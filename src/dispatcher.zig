@@ -236,6 +236,90 @@ pub fn scanMultiOwned(
     };
 }
 
+/// simdjson-compatible Stage 1 structural index builder.
+pub fn indexStage1(
+    data: []const u8,
+    opts: types.Stage1Options,
+    out: types.Stage1Output,
+) types.Stage1Stats {
+    const chosen: types.Engine = if (opts.engine != .auto)
+        opts.engine
+    else if (simd.hasHardwareNeon() and data.len >= 512 * 1024)
+        .neon_mt
+    else if (simd.hasHardwareNeon())
+        .neon
+    else
+        .scalar;
+
+    const t0 = nowNs();
+    var stats = switch (chosen) {
+        .scalar, .simd => scalar.indexStage1(data, opts, out),
+        .neon => simd.indexStage1Neon(data, opts, out),
+        .neon_mt, .metal => simd.indexStage1NeonMt(data, opts, out),
+        .auto => unreachable,
+    };
+    const t1 = nowNs();
+    stats.elapsed_ns = if (t1 >= t0) t1 - t0 else 0;
+    return stats;
+}
+
+/// High-level Stage 1 structural indexer that allocates exact-sized offset buffers.
+pub fn indexStage1Owned(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    opts: types.Stage1Options,
+) !types.OwnedStage1Result {
+    var s_cap: usize = if (opts.collect_offsets) @max(data.len / 8, 1024) else 0;
+    var nl_cap: usize = if (opts.collect_offsets) @max(data.len / 256, 256) else 0;
+
+    var s_buf: []u64 = if (s_cap > 0) try allocator.alloc(u64, s_cap) else &.{};
+    errdefer if (s_buf.len > 0) allocator.free(s_buf);
+    var nl_buf: []u64 = if (nl_cap > 0) try allocator.alloc(u64, nl_cap) else &.{};
+    errdefer if (nl_buf.len > 0) allocator.free(nl_buf);
+
+    var stats = indexStage1(data, opts, .{
+        .structural_offsets = s_buf,
+        .newline_offsets = nl_buf,
+    });
+
+    if (stats.truncated) {
+        if (opts.collect_offsets and stats.structural_count > s_cap) {
+            if (s_buf.len > 0) allocator.free(s_buf);
+            s_cap = @intCast(stats.structural_count);
+            s_buf = try allocator.alloc(u64, s_cap);
+        }
+        if (opts.collect_offsets and stats.newline_count > nl_cap) {
+            if (nl_buf.len > 0) allocator.free(nl_buf);
+            nl_cap = @intCast(stats.newline_count);
+            nl_buf = try allocator.alloc(u64, nl_cap);
+        }
+        stats = indexStage1(data, opts, .{
+            .structural_offsets = s_buf,
+            .newline_offsets = nl_buf,
+        });
+    }
+
+    const final_s: []u64 = if (opts.collect_offsets and stats.structurals_written > 0)
+        try allocator.realloc(s_buf, @intCast(stats.structurals_written))
+    else blk: {
+        if (s_buf.len > 0) allocator.free(s_buf);
+        break :blk &.{};
+    };
+    const final_nl: []u64 = if (opts.collect_offsets and stats.newlines_written > 0)
+        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
+    else blk: {
+        if (nl_buf.len > 0) allocator.free(nl_buf);
+        break :blk &.{};
+    };
+
+    return .{
+        .structural_offsets = final_s,
+        .newline_offsets = final_nl,
+        .stats = stats,
+        .allocator = allocator,
+    };
+}
+
 test "dispatcher produces identical results across scalar, simd, and auto engines" {
     const gpa = std.testing.allocator;
     const sample =

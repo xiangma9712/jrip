@@ -28,7 +28,10 @@ typedef struct {
 typedef struct {
     uint32_t num_patterns;
     uint32_t unique_first_count;
+    uint32_t has_len1;
+    uint32_t unique_second_count;
     uint32_t unique_first_bytes[8];
+    uint32_t unique_second_bytes[8];
     uint32_t offsets[32];
     uint32_t lengths[32];
     uint32_t first_byte_mask[256];
@@ -611,6 +614,10 @@ int jrip_metal_scan_multi(
             tbl->num_patterns = num_patterns;
             uint32_t byte_off = 0;
             uint32_t ufc = 0;
+            uint32_t usc = 0;
+            uint32_t has_len1 = 0;
+            uint8_t second_seen[256];
+            memset(second_seen, 0, sizeof(second_seen));
             for (uint32_t p = 0; p < num_patterns; ++p) {
                 size_t plen = pattern_lens[p];
                 if (plen == 0 || patterns[p] == NULL) continue;
@@ -630,9 +637,23 @@ int jrip_metal_scan_multi(
                     ufc++;
                 }
                 tbl->first_byte_mask[fb] |= (1u << p);
+                if (plen == 1) {
+                    has_len1 = 1u;
+                } else {
+                    uint8_t sb = patterns[p][1];
+                    if (second_seen[sb] == 0) {
+                        second_seen[sb] = 1;
+                        if (usc < 8u) {
+                            tbl->unique_second_bytes[usc] = (uint32_t)sb;
+                        }
+                        usc++;
+                    }
+                }
             }
             if (rc != 0) break;
             tbl->unique_first_count = ufc;
+            tbl->has_len1 = has_len1;
+            tbl->unique_second_count = usc;
 
             memset([g_multi_stats_buf contents], 0, sizeof(JripMultiStatsHost));
 

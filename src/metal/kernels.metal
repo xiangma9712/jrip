@@ -615,7 +615,10 @@ kernel void jrip_scan_phase2(
 struct JripMultiPatTable {
     uint32_t num_patterns;
     uint32_t unique_first_count;
+    uint32_t has_len1;
+    uint32_t unique_second_count;
     uint32_t unique_first_bytes[8];
+    uint32_t unique_second_bytes[8];
     uint32_t offsets[32];
     uint32_t lengths[32];
     uint32_t first_byte_mask[256];
@@ -711,8 +714,25 @@ kernel void jrip_scan_multi_phase1(
                         c3 |= swar_eq_exact(vec.w, sp);
                     }
                     if ((c0 | c1 | c2 | c3) != 0u) {
-                        cmask = pack4_msb(c0) | (pack4_msb(c1) << 4u) |
-                                (pack4_msb(c2) << 8u) | (pack4_msb(c3) << 12u);
+                        uint32_t c_first = pack4_msb(c0) | (pack4_msb(c1) << 4u) |
+                                           (pack4_msb(c2) << 8u) | (pack4_msb(c3) << 12u);
+                        if (pats.has_len1 == 0u && pats.unique_second_count <= 8u) {
+                            uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+                            const uint usc = pats.unique_second_count;
+                            for (uint u = 0u; u < usc; ++u) {
+                                uint32_t sp2 = pats.unique_second_bytes[u] * 0x01010101u;
+                                d0 |= swar_eq_exact(vec.x, sp2);
+                                d1 |= swar_eq_exact(vec.y, sp2);
+                                d2 |= swar_eq_exact(vec.z, sp2);
+                                d3 |= swar_eq_exact(vec.w, sp2);
+                            }
+                            uint32_t c_second = pack4_msb(d0) | (pack4_msb(d1) << 4u) |
+                                                (pack4_msb(d2) << 8u) | (pack4_msb(d3) << 12u);
+                            /* Keep bit 15 conservatively so matches starting on byte 15 are verified across 16B boundary. */
+                            cmask = c_first & ((c_second >> 1u) | 0x8000u);
+                        } else {
+                            cmask = c_first;
+                        }
                     }
                 } else {
                     cmask = 0xFFFFu;

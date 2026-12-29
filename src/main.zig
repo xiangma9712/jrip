@@ -337,6 +337,8 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     var pattern: []const u8 = "\"input_tokens\"";
     var patterns_csv: ?[]const u8 = null;
     var quote_mode: jrip.QuoteMode = .any;
+    var index_mode = false;
+    var include_scalars = false;
     var iters: usize = 10;
     var warmup: usize = 2;
     var cold = false;
@@ -368,6 +370,10 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             cold = true;
         } else if (std.mem.eql(u8, a, "--collect-newlines")) {
             collect_nl = true;
+        } else if (std.mem.eql(u8, a, "--index")) {
+            index_mode = true;
+        } else if (std.mem.eql(u8, a, "--scalars")) {
+            include_scalars = true;
         } else if (std.mem.eql(u8, a, "--markdown")) {
             markdown = true;
         } else {
@@ -378,6 +384,11 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     if (files.items.len == 0) {
         std.debug.print("Usage: jrip bench <files...> [--pattern <pat>] [--patterns <p1,p2,...>] [--quote <mode>] [--iters N] [--cold] [--markdown]\n", .{});
         std.process.exit(1);
+    }
+
+    if (index_mode) {
+        try cmdBenchStage1(gpa, w, files.items, include_scalars, collect_nl, iters, warmup, cold, markdown);
+        return;
     }
 
     if (patterns_csv) |csv| {
@@ -848,6 +859,177 @@ fn cmdBenchMulti(
                 "PASS";
             try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {d} | {d} | {s} |\n", .{
                 r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, gpu_ms, r.newlines, r.matches, verify_label,
+            });
+        }
+    }
+}
+
+/// Generates a realistic skewed-line-length, high-escape-density Agent JSONL test file.
+fn cmdBenchStage1(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    file_paths: []const []const u8,
+    include_scalars: bool,
+    collect_offsets: bool,
+    iters: usize,
+    warmup: usize,
+    cold: bool,
+    markdown: bool,
+) !void {
+    var engines: std.ArrayList(jrip.Engine) = .empty;
+    defer engines.deinit(gpa);
+    try engines.append(gpa, .scalar);
+    if (jrip.simd.hasHardwareNeon()) {
+        try engines.append(gpa, .neon);
+        try engines.append(gpa, .neon_mt);
+    }
+
+    var hot_files: std.ArrayList(jrip.MappedFile) = .empty;
+    defer {
+        for (hot_files.items) |*mf| mf.close();
+        hot_files.deinit(gpa);
+    }
+    var total_bytes: u64 = 0;
+    for (file_paths) |p| {
+        var mf = try jrip.MappedFile.open(p, .{ .cold_hint = cold });
+        total_bytes += mf.len;
+        if (!cold) {
+            _ = mf.warmPages();
+            try hot_files.append(gpa, mf);
+        } else {
+            mf.close();
+        }
+    }
+
+    const s_cap: usize = if (collect_offsets) @max(@as(usize, @intCast(total_bytes / 4)), 65536) else 0;
+    const nl_cap: usize = if (collect_offsets) @max(@as(usize, @intCast(total_bytes / 16)), 16384) else 0;
+    const s_buf: []u64 = if (s_cap > 0) try gpa.alloc(u64, s_cap) else &.{};
+    defer if (s_cap > 0) gpa.free(s_buf);
+    const nl_buf: []u64 = if (nl_cap > 0) try gpa.alloc(u64, nl_cap) else &.{};
+    defer if (nl_cap > 0) gpa.free(nl_buf);
+
+    var ref_nl: u64 = 0;
+    var ref_s: u64 = 0;
+    var ref_hash: u64 = 0;
+
+    var rows: std.ArrayList(EngineBenchRow) = .empty;
+    defer rows.deinit(gpa);
+    const times = try gpa.alloc(u64, iters);
+    defer gpa.free(times);
+
+    for (engines.items) |eng| {
+        const opts = jrip.Stage1Options{
+            .engine = eng,
+            .include_scalars = include_scalars,
+            .collect_offsets = collect_offsets,
+        };
+        if (!cold) {
+            for (0..warmup) |_| {
+                for (hot_files.items) |mf| {
+                    _ = jrip.indexStage1(mf.data(), opts, .{
+                        .structural_offsets = s_buf,
+                        .newline_offsets = nl_buf,
+                    });
+                }
+            }
+        }
+
+        var last_nl: u64 = 0;
+        var last_s: u64 = 0;
+        var last_hash: u64 = 0;
+        for (0..iters) |it| {
+            var iter_ns: u64 = 0;
+            last_nl = 0;
+            last_s = 0;
+            var hasher = std.hash.Wyhash.init(0);
+            if (!cold) {
+                for (hot_files.items) |mf| {
+                    const st = jrip.indexStage1(mf.data(), opts, .{
+                        .structural_offsets = s_buf,
+                        .newline_offsets = nl_buf,
+                    });
+                    iter_ns += st.elapsed_ns;
+                    last_nl += st.newline_count;
+                    last_s += st.structural_count;
+                    const sw: usize = @intCast(@min(st.structurals_written, s_buf.len));
+                    hasher.update(std.mem.sliceAsBytes(s_buf[0..sw]));
+                }
+            } else {
+                for (file_paths) |p| {
+                    jrip.mmap.dropFilePageCache(p);
+                    const t0 = jrip.nowNs();
+                    var mf = try jrip.MappedFile.open(p, .{ .cold_hint = true });
+                    defer mf.close();
+                    const st = jrip.indexStage1(mf.data(), opts, .{
+                        .structural_offsets = s_buf,
+                        .newline_offsets = nl_buf,
+                    });
+                    const t1 = jrip.nowNs();
+                    iter_ns += if (t1 >= t0) t1 - t0 else 0;
+                    last_nl += st.newline_count;
+                    last_s += st.structural_count;
+                    const sw: usize = @intCast(@min(st.structurals_written, s_buf.len));
+                    hasher.update(std.mem.sliceAsBytes(s_buf[0..sw]));
+                }
+            }
+            last_hash = hasher.final();
+            times[it] = iter_ns;
+        }
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        if (eng == .scalar) {
+            ref_nl = last_nl;
+            ref_s = last_s;
+            ref_hash = last_hash;
+        }
+        try rows.append(gpa, .{
+            .engine = eng,
+            .bytes = total_bytes,
+            .newlines = last_nl,
+            .matches = last_s,
+            .p50_ns = percentile(times, 0.50),
+            .p99_ns = percentile(times, 0.99),
+            .min_ns = times[0],
+            .gpu_p50_ns = 0,
+            .verified = (last_nl == ref_nl and last_s == ref_s and last_hash == ref_hash),
+        });
+    }
+
+    const mode_label = if (cold) "COLD" else "HOT";
+    if (!markdown) {
+        try w.print("Stage 1 Structural Index ({s}) | Size: {d:.2} MiB | Scalars: {s} | Offsets: {s} | Iters: {d}\n", .{
+            mode_label,
+            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+            if (include_scalars) "yes" else "no",
+            if (collect_offsets) "yes" else "no",
+            iters,
+        });
+        try w.writeAll("-----------------------------------------------------------------------------------------------------\n");
+        try w.writeAll("Engine   |  p50 GB/s | Peak GB/s |   p50 ms |   p99 ms |    Lines |  Tokens  | Verify\n");
+        try w.writeAll("-----------------------------------------------------------------------------------------------------\n");
+        for (rows.items) |r| {
+            const p50_s = @as(f64, @floatFromInt(@max(r.p50_ns, 1))) / 1e9;
+            const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
+            const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
+            const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
+            const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {d:>8} | {d:>8} | {s}\n", .{
+                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, p99_ms, r.newlines, r.matches, if (r.verified) "PASS" else "MISMATCH",
+            });
+        }
+    } else {
+        try w.print("### jrip Stage 1 Index ({s}, scalars=`{s}`, offsets=`{s}`)\n", .{
+            mode_label,
+            if (include_scalars) "yes" else "no",
+            if (collect_offsets) "yes" else "no",
+        });
+        try w.writeAll("| Engine | p50 GB/s | Peak GB/s | p50 ms | Lines | Tokens | Verify |\n|---|---:|---:|---:|---:|---:|---|\n");
+        for (rows.items) |r| {
+            const p50_s = @as(f64, @floatFromInt(@max(r.p50_ns, 1))) / 1e9;
+            const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
+            const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
+            const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d} | {d} | {s} |\n", .{
+                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, r.newlines, r.matches, if (r.verified) "PASS" else "MISMATCH",
             });
         }
     }

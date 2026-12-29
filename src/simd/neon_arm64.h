@@ -148,6 +148,46 @@ void jrip_neon_scan_multi_mt(
     jrip_neon_result_t *out_res
 );
 
+typedef struct jrip_stage1_result {
+    uint64_t newline_count;
+    uint64_t newlines_written;
+    uint64_t structural_count;
+    uint64_t structurals_written;
+    uint32_t truncated;
+} jrip_stage1_result_t;
+
+/**
+ * simdjson-compatible Stage 1 structural indexer (ARM64 NEON `vqtbl1q_u8` + `PMULL`).
+ * Marks `{ } [ ] : ,`, opening `"`, record-boundary `\n`, and optionally non-string scalar starts.
+ */
+void jrip_neon_index_stage1(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+);
+
+/**
+ * Multi-core P-core ARM64 NEON + PMULL Stage 1 structural indexer.
+ * Splits on `\n` boundaries so every worker starts at exact state `(0, 0, prev_was_delim = 1)`.
+ */
+void jrip_neon_index_stage1_mt(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -311,3 +311,96 @@ pub fn scanMulti(
     stats.truncated = truncated;
     return stats;
 }
+
+/// Exact ground-truth oracle for `simdjson`-compatible Stage 1 structural indexing.
+/// Marks `{ } [ ] : ,`, opening `"`, record-boundary `\n`, and (optionally) the
+/// first byte of non-string scalars (numbers, `true`, `false`, `null`).
+pub fn indexStage1(
+    data: []const u8,
+    opts: types.Stage1Options,
+    out: types.Stage1Output,
+) types.Stage1Stats {
+    var stats = types.Stage1Stats{
+        .bytes_scanned = data.len,
+        .engine_used = .scalar,
+    };
+
+    const collect_s = opts.collect_offsets and out.structural_offsets.len > 0;
+    const collect_nl = opts.collect_offsets and out.newline_offsets.len > 0;
+
+    var in_quote = false;
+    var odd_backslash = false;
+    var prev_was_delim = true;
+
+    var nl_count: u64 = 0;
+    var nl_written: u64 = 0;
+    var s_count: u64 = 0;
+    var s_written: u64 = 0;
+    var truncated = false;
+
+    for (data, 0..) |b, i| {
+        const pre_in_quote = in_quote;
+
+        if (b == '\n') {
+            if (collect_nl) {
+                if (nl_written < out.newline_offsets.len) {
+                    out.newline_offsets[@intCast(nl_written)] = @intCast(i);
+                    nl_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            nl_count += 1;
+            if (collect_s) {
+                if (s_written < out.structural_offsets.len) {
+                    out.structural_offsets[@intCast(s_written)] = @intCast(i);
+                    s_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            s_count += 1;
+            in_quote = false;
+            odd_backslash = false;
+            prev_was_delim = true;
+            continue;
+        }
+
+        const is_op = (b == '{' or b == '}' or b == '[' or b == ']' or b == ':' or b == ',');
+        const is_ws = (b == ' ' or b == '\t' or b == '\r');
+        const is_open_q = (!pre_in_quote and b == '"');
+        const is_scalar_start = opts.include_scalars and !pre_in_quote and prev_was_delim and !is_op and !is_ws and b != '"';
+
+        if ((!pre_in_quote and is_op) or is_open_q or is_scalar_start) {
+            if (collect_s) {
+                if (s_written < out.structural_offsets.len) {
+                    out.structural_offsets[@intCast(s_written)] = @intCast(i);
+                    s_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            s_count += 1;
+        }
+
+        prev_was_delim = (!pre_in_quote) and (is_op or is_ws);
+
+        if (b == '\\') {
+            odd_backslash = if (in_quote) !odd_backslash else false;
+        } else if (b == '"') {
+            if (!odd_backslash) {
+                in_quote = !in_quote;
+            }
+            odd_backslash = false;
+        } else {
+            odd_backslash = false;
+        }
+    }
+
+    stats.newline_count = nl_count;
+    stats.newlines_written = nl_written;
+    stats.structural_count = s_count;
+    stats.structurals_written = s_written;
+    stats.truncated = truncated;
+    return stats;
+}

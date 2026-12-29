@@ -165,6 +165,44 @@ pub const OwnedMultiScanResult = struct {
     }
 };
 
+pub const Stage1Options = struct {
+    engine: Engine = .auto,
+    /// When true, also indexes the first byte of non-string scalars (numbers, true/false/null).
+    include_scalars: bool = false,
+    /// When false, counts structural tokens and newlines without materializing offset arrays.
+    collect_offsets: bool = true,
+};
+
+pub const Stage1Output = struct {
+    structural_offsets: []u64 = &.{},
+    newline_offsets: []u64 = &.{},
+};
+
+pub const Stage1Stats = struct {
+    bytes_scanned: u64 = 0,
+    newline_count: u64 = 0,
+    structural_count: u64 = 0,
+    newlines_written: u64 = 0,
+    structurals_written: u64 = 0,
+    elapsed_ns: u64 = 0,
+    engine_used: Engine = .scalar,
+    truncated: bool = false,
+};
+
+pub const OwnedStage1Result = struct {
+    structural_offsets: []u64,
+    newline_offsets: []u64,
+    stats: Stage1Stats,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *OwnedStage1Result) void {
+        if (self.structural_offsets.len > 0) self.allocator.free(self.structural_offsets);
+        if (self.newline_offsets.len > 0) self.allocator.free(self.newline_offsets);
+        self.structural_offsets = &.{};
+        self.newline_offsets = &.{};
+    }
+};
+
 /// Given a byte offset inside `data`, returns the enclosing JSONL line slice (excluding trailing `\n` / `\r`).
 /// This is the heart of Filter-First: only matched lines are sliced, never the entire corpus.
 pub fn extractEnclosingLine(data: []const u8, offset: usize) []const u8 {

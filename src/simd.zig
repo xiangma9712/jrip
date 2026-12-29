@@ -89,6 +89,38 @@ extern fn jrip_neon_scan_multi(
     out_res: *NeonResult,
 ) void;
 
+const Stage1Result = extern struct {
+    newline_count: u64,
+    newlines_written: u64,
+    structural_count: u64,
+    structurals_written: u64,
+    truncated: u32,
+};
+
+extern fn jrip_neon_index_stage1(
+    data: [*]const u8,
+    len: usize,
+    include_scalars: u32,
+    collect_offsets: u32,
+    out_structural_offsets: ?[*]u64,
+    structural_cap: usize,
+    out_newline_offsets: ?[*]u64,
+    newline_cap: usize,
+    out_res: *Stage1Result,
+) void;
+
+extern fn jrip_neon_index_stage1_mt(
+    data: [*]const u8,
+    len: usize,
+    include_scalars: u32,
+    collect_offsets: u32,
+    out_structural_offsets: ?[*]u64,
+    structural_cap: usize,
+    out_newline_offsets: ?[*]u64,
+    newline_cap: usize,
+    out_res: *Stage1Result,
+) void;
+
 extern fn jrip_neon_scan_multi_mt(
     data: [*]const u8,
     len: usize,
@@ -347,6 +379,80 @@ pub fn scanMultiNeonMt(
         };
     }
     return scalar.scanMulti(data, opts, out);
+}
+
+/// simdjson-compatible Stage 1 structural indexer (ARM64 NEON `vqtbl1q_u8` + `PMULL`).
+pub fn indexStage1Neon(
+    data: []const u8,
+    opts: types.Stage1Options,
+    out: types.Stage1Output,
+) types.Stage1Stats {
+    const scalar = @import("scalar.zig");
+    if (comptime build_options.enable_neon and builtin.cpu.arch == .aarch64) {
+        var res: Stage1Result = undefined;
+        const dummy: [1]u8 = .{0};
+        const data_ptr: [*]const u8 = if (data.len > 0) data.ptr else &dummy;
+        const s_ptr: ?[*]u64 = if (out.structural_offsets.len > 0) out.structural_offsets.ptr else null;
+        const nl_ptr: ?[*]u64 = if (out.newline_offsets.len > 0) out.newline_offsets.ptr else null;
+        jrip_neon_index_stage1(
+            data_ptr,
+            data.len,
+            if (opts.include_scalars) 1 else 0,
+            if (opts.collect_offsets) 1 else 0,
+            s_ptr,
+            out.structural_offsets.len,
+            nl_ptr,
+            out.newline_offsets.len,
+            &res,
+        );
+        return .{
+            .bytes_scanned = data.len,
+            .newline_count = res.newline_count,
+            .newlines_written = res.newlines_written,
+            .structural_count = res.structural_count,
+            .structurals_written = res.structurals_written,
+            .engine_used = .neon,
+            .truncated = res.truncated != 0,
+        };
+    }
+    return scalar.indexStage1(data, opts, out);
+}
+
+/// Multi-core P-core ARM64 NEON + PMULL Stage 1 structural indexer.
+pub fn indexStage1NeonMt(
+    data: []const u8,
+    opts: types.Stage1Options,
+    out: types.Stage1Output,
+) types.Stage1Stats {
+    const scalar = @import("scalar.zig");
+    if (comptime build_options.enable_neon and builtin.cpu.arch == .aarch64) {
+        var res: Stage1Result = undefined;
+        const dummy: [1]u8 = .{0};
+        const data_ptr: [*]const u8 = if (data.len > 0) data.ptr else &dummy;
+        const s_ptr: ?[*]u64 = if (out.structural_offsets.len > 0) out.structural_offsets.ptr else null;
+        const nl_ptr: ?[*]u64 = if (out.newline_offsets.len > 0) out.newline_offsets.ptr else null;
+        jrip_neon_index_stage1_mt(
+            data_ptr,
+            data.len,
+            if (opts.include_scalars) 1 else 0,
+            if (opts.collect_offsets) 1 else 0,
+            s_ptr,
+            out.structural_offsets.len,
+            nl_ptr,
+            out.newline_offsets.len,
+            &res,
+        );
+        return .{
+            .bytes_scanned = data.len,
+            .newline_count = res.newline_count,
+            .newlines_written = res.newlines_written,
+            .structural_count = res.structural_count,
+            .structurals_written = res.structurals_written,
+            .engine_used = .neon_mt,
+            .truncated = res.truncated != 0,
+        };
+    }
+    return scalar.indexStage1(data, opts, out);
 }
 
 /// Portable Zig `@Vector(32, u8)` SIMD scanner (compiles to NEON on ARM64, AVX2/SSE on x86_64).
@@ -675,5 +781,79 @@ test "multi-pattern neon and neon-mt match scalar oracle in Phase 1 and Phase 2"
         try std.testing.expectEqual(ref.match_count, got_mt.match_count);
         try std.testing.expectEqualSlices(u64, &c_ref, &c_got);
         try std.testing.expectEqualSlices(types.MultiMatch, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(got_mt.matches_written)]);
+    }
+
+    // Mixed 1-byte + multi-byte patterns exercise the safe fallback path
+    const mixed_pats = [_][]const u8{ ":", "sk-proj-", "AKIA", "}" };
+    var mc_ref: [mixed_pats.len]u64 = undefined;
+    var mc_got: [mixed_pats.len]u64 = undefined;
+    const mm_cap = reps * 40 + 16;
+    const mm_ref = try gpa.alloc(types.MultiMatch, mm_cap);
+    defer gpa.free(mm_ref);
+    const mm_got = try gpa.alloc(types.MultiMatch, mm_cap);
+    defer gpa.free(mm_got);
+    const mopts = types.MultiScanOptions{
+        .quote_mode = .any,
+        .patterns = &mixed_pats,
+        .collect_newlines = false,
+        .collect_matches = true,
+    };
+    const mref = scalar.scanMulti(big, mopts, .{ .matches = mm_ref, .pattern_counts = &mc_ref });
+    const mgot = scanMultiNeonMt(big, mopts, .{ .matches = mm_got, .pattern_counts = &mc_got });
+    try std.testing.expectEqual(mref.match_count, mgot.match_count);
+    try std.testing.expectEqualSlices(u64, &mc_ref, &mc_got);
+    try std.testing.expectEqualSlices(types.MultiMatch, mm_ref[0..@intCast(mref.matches_written)], mm_got[0..@intCast(mgot.matches_written)]);
+}
+
+test "Stage 1 structural indexer (neon and neon-mt) matches scalar oracle across escapes, scalars, and >1.3 MiB" {
+    const scalar = @import("scalar.zig");
+    const gpa = std.testing.allocator;
+
+    var unit: std.ArrayList(u8) = .empty;
+    defer unit.deinit(gpa);
+    for (0..67) |bs_len| {
+        try unit.appendSlice(gpa, "{\"a\":123,\"b\":true,\"c\":null,\"d\":\"");
+        for (0..bs_len) |_| try unit.append(gpa, '\\');
+        try unit.appendSlice(gpa, "\\\"fake:{},[]\\\"\",\"e\":[1,2,3]}\n");
+    }
+    try unit.appendSlice(gpa, "{\"bad\":\"unclosed\n{\"ok\": 42, \\\"str\\\": \"v\"}\n");
+
+    const unit_len = unit.items.len;
+    const reps = (1_350_000 / unit_len) + 1;
+    const big = try gpa.alloc(u8, unit_len * reps);
+    defer gpa.free(big);
+    for (0..reps) |r| {
+        @memcpy(big[r * unit_len .. (r + 1) * unit_len], unit.items);
+    }
+
+    const s_cap = big.len / 4 + 1024;
+    const nl_cap = reps * 80 + 16;
+    const s_ref = try gpa.alloc(u64, s_cap);
+    defer gpa.free(s_ref);
+    const nl_ref = try gpa.alloc(u64, nl_cap);
+    defer gpa.free(nl_ref);
+    const s_got = try gpa.alloc(u64, s_cap);
+    defer gpa.free(s_got);
+    const nl_got = try gpa.alloc(u64, nl_cap);
+    defer gpa.free(nl_got);
+
+    for ([_]bool{ false, true }) |inc_sc| {
+        const opts = types.Stage1Options{
+            .include_scalars = inc_sc,
+            .collect_offsets = true,
+        };
+        const ref = scalar.indexStage1(big, opts, .{ .structural_offsets = s_ref, .newline_offsets = nl_ref });
+
+        const got_n = indexStage1Neon(big, opts, .{ .structural_offsets = s_got, .newline_offsets = nl_got });
+        try std.testing.expectEqual(ref.newline_count, got_n.newline_count);
+        try std.testing.expectEqual(ref.structural_count, got_n.structural_count);
+        try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(got_n.newlines_written)]);
+        try std.testing.expectEqualSlices(u64, s_ref[0..@intCast(ref.structurals_written)], s_got[0..@intCast(got_n.structurals_written)]);
+
+        const got_mt = indexStage1NeonMt(big, opts, .{ .structural_offsets = s_got, .newline_offsets = nl_got });
+        try std.testing.expectEqual(ref.newline_count, got_mt.newline_count);
+        try std.testing.expectEqual(ref.structural_count, got_mt.structural_count);
+        try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(got_mt.newlines_written)]);
+        try std.testing.expectEqualSlices(u64, s_ref[0..@intCast(ref.structurals_written)], s_got[0..@intCast(got_mt.structurals_written)]);
     }
 }

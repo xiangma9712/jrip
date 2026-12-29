@@ -795,8 +795,13 @@ static void jrip_neon_scan_multi_slice(
     memset(first_byte_mask, 0, sizeof(first_byte_mask));
     uint8_t lo_lut[16];
     uint8_t hi_lut[16];
+    uint8_t lo1_lut[16];
+    uint8_t hi1_lut[16];
     memset(lo_lut, 0, sizeof(lo_lut));
     memset(hi_lut, 0, sizeof(hi_lut));
+    memset(lo1_lut, 0, sizeof(lo1_lut));
+    memset(hi1_lut, 0, sizeof(hi1_lut));
+    bool has_len1 = false;
 
     for (uint32_t p = 0; p < np; ++p) {
         if (pattern_lens[p] == 0 || patterns[p] == NULL) continue;
@@ -805,10 +810,19 @@ static void jrip_neon_scan_multi_slice(
         uint8_t bucket = (uint8_t)(1u << (p & 7u));
         lo_lut[fb & 0x0Fu] |= bucket;
         hi_lut[(fb >> 4) & 0x0Fu] |= bucket;
+        if (pattern_lens[p] == 1) {
+            has_len1 = true;
+        } else {
+            uint8_t sb = patterns[p][1];
+            lo1_lut[sb & 0x0Fu] |= bucket;
+            hi1_lut[(sb >> 4) & 0x0Fu] |= bucket;
+        }
     }
 
     const uint8x16_t v_lo = vld1q_u8(lo_lut);
     const uint8x16_t v_hi = vld1q_u8(hi_lut);
+    const uint8x16_t v_lo1 = vld1q_u8(lo1_lut);
+    const uint8x16_t v_hi1 = vld1q_u8(hi1_lut);
     const uint8x16_t v_0f = vdupq_n_u8(0x0Fu);
     const uint8x16_t v_nl = vdupq_n_u8('\n');
     const uint8x16_t v_q  = vdupq_n_u8('"');
@@ -909,10 +923,35 @@ static void jrip_neon_scan_multi_slice(
         }
 
         if (np > 0 && quote_filter != 0) {
-            uint8x16_t h0 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b0, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b0, 4)));
-            uint8x16_t h1 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b1, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b1, 4)));
-            uint8x16_t h2 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b2, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b2, 4)));
-            uint8x16_t h3 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b3, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b3, 4)));
+            uint8x16_t f0 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b0, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b0, 4)));
+            uint8x16_t f1 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b1, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b1, 4)));
+            uint8x16_t f2 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b2, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b2, 4)));
+            uint8x16_t f3 = vandq_u8(vqtbl1q_u8(v_lo, vandq_u8(b3, v_0f)), vqtbl1q_u8(v_hi, vshrq_n_u8(b3, 4)));
+
+            uint8x16_t h0, h1, h2, h3;
+            if (!has_len1 && i + 65 <= total_len) {
+                /* 2-byte Teddy prefilter: intersect byte-0 and byte-1 nibble-LUT bucket masks.
+                 * Uses `vextq_u8` for zero extra loads on b0..b2. */
+                uint8x16_t s0 = vextq_u8(b0, b1, 1);
+                uint8x16_t s1 = vextq_u8(b1, b2, 1);
+                uint8x16_t s2 = vextq_u8(b2, b3, 1);
+                uint8x16_t s3 = vld1q_u8(data + i + 49);
+
+                uint8x16_t g0 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(s0, v_0f)), vqtbl1q_u8(v_hi1, vshrq_n_u8(s0, 4)));
+                uint8x16_t g1 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(s1, v_0f)), vqtbl1q_u8(v_hi1, vshrq_n_u8(s1, 4)));
+                uint8x16_t g2 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(s2, v_0f)), vqtbl1q_u8(v_hi1, vshrq_n_u8(s2, 4)));
+                uint8x16_t g3 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(s3, v_0f)), vqtbl1q_u8(v_hi1, vshrq_n_u8(s3, 4)));
+
+                h0 = vandq_u8(f0, g0);
+                h1 = vandq_u8(f1, g1);
+                h2 = vandq_u8(f2, g2);
+                h3 = vandq_u8(f3, g3);
+            } else {
+                h0 = f0;
+                h1 = f1;
+                h2 = f2;
+                h3 = f3;
+            }
 
             if (vmaxvq_u8(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) != 0) {
                 uint64_t cand_mask = neon_movemask_bulk(
@@ -1003,6 +1042,19 @@ void jrip_neon_scan_multi(
     );
 }
 
+static void jrip_neon_index_stage1_slice(
+    const uint8_t *data,
+    size_t start,
+    size_t end,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+);
+
 static void *jrip_mt_worker_main(void *arg) {
     JripMtSlot *slot = (JripMtSlot *)arg;
 #ifdef __APPLE__
@@ -1019,7 +1071,26 @@ static void *jrip_mt_worker_main(void *arg) {
         pthread_mutex_unlock(&g_work_mutex);
 
         if (slot->data != NULL && slot->end > slot->start) {
-            if (slot->is_multi) {
+            if (slot->is_multi == 2u) {
+                jrip_stage1_result_t sres;
+                jrip_neon_index_stage1_slice(
+                    slot->data,
+                    slot->start,
+                    slot->end,
+                    slot->collect_matches,   /* include_scalars */
+                    slot->collect_newlines,  /* collect_offsets */
+                    (slot->collect_newlines && slot->m_cap > 0) ? slot->m_buf : NULL,
+                    slot->collect_newlines ? slot->m_cap : 0,
+                    (slot->collect_newlines && slot->nl_cap > 0) ? slot->nl_buf : NULL,
+                    slot->collect_newlines ? slot->nl_cap : 0,
+                    &sres
+                );
+                slot->res.newline_count = sres.newline_count;
+                slot->res.newlines_written = sres.newlines_written;
+                slot->res.match_count = sres.structural_count;
+                slot->res.matches_written = sres.structurals_written;
+                slot->res.truncated = sres.truncated;
+            } else if (slot->is_multi == 1u) {
                 jrip_neon_scan_multi_slice(
                     slot->data,
                     slot->start,
@@ -1383,6 +1454,7 @@ static void jrip_neon_scan_mt_impl(
     out_res->truncated = truncated;
 }
 
+
 void jrip_neon_scan_phase1_mt(
     const uint8_t *data,
     size_t len,
@@ -1653,6 +1725,519 @@ void jrip_neon_scan_multi_mt(
     out_res->truncated = truncated;
 }
 
+/* ---- Stage 1 simdjson-compatible Structural Indexer (vqtbl1q_u8 + PMULL) ---- */
+
+static inline void jrip_stage1_scalar_range(
+    const uint8_t *data,
+    size_t start,
+    size_t end,
+    uint32_t include_scalars,
+    uint32_t do_collect_s,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint32_t do_collect_nl,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint64_t *in_quote_io,
+    uint64_t *prev_escaped_io,
+    uint64_t *prev_was_delim_io,
+    uint64_t *nl_count_io,
+    uint64_t *nl_written_io,
+    uint64_t *s_count_io,
+    uint64_t *s_written_io,
+    uint32_t *truncated_io
+) {
+    uint64_t in_q = *in_quote_io;
+    uint64_t odd_bs = *prev_escaped_io;
+    uint64_t prev_delim = *prev_was_delim_io;
+
+    for (size_t i = start; i < end; ++i) {
+        const uint8_t b = data[i];
+        const uint64_t pre_in_q = in_q;
+
+        if (b == '\n') {
+            if (do_collect_nl) {
+                if (*nl_written_io < newline_cap) {
+                    out_newline_offsets[(*nl_written_io)++] = (uint64_t)i;
+                } else {
+                    *truncated_io = 1;
+                }
+            }
+            (*nl_count_io)++;
+            if (do_collect_s) {
+                if (*s_written_io < structural_cap) {
+                    out_structural_offsets[(*s_written_io)++] = (uint64_t)i;
+                } else {
+                    *truncated_io = 1;
+                }
+            }
+            (*s_count_io)++;
+            in_q = 0;
+            odd_bs = 0;
+            prev_delim = 1;
+            continue;
+        }
+
+        const bool is_op = (b == '{' || b == '}' || b == '[' || b == ']' || b == ':' || b == ',');
+        const bool is_ws = (b == ' ' || b == '\t' || b == '\r');
+        const bool is_open_q = (pre_in_q == 0 && b == '"');
+        const bool is_scalar_start = (include_scalars != 0) && (pre_in_q == 0) && (prev_delim != 0) &&
+                                     !is_op && !is_ws && (b != '"');
+
+        if ((pre_in_q == 0 && is_op) || is_open_q || is_scalar_start) {
+            if (do_collect_s) {
+                if (*s_written_io < structural_cap) {
+                    out_structural_offsets[(*s_written_io)++] = (uint64_t)i;
+                } else {
+                    *truncated_io = 1;
+                }
+            }
+            (*s_count_io)++;
+        }
+
+        prev_delim = ((pre_in_q == 0) && (is_op || is_ws)) ? 1ULL : 0ULL;
+
+        if (b == '\\') {
+            odd_bs = (in_q != 0) ? (odd_bs ^ 1ULL) : 0ULL;
+        } else if (b == '"') {
+            if (odd_bs == 0) in_q ^= 1ULL;
+            odd_bs = 0;
+        } else {
+            odd_bs = 0;
+        }
+    }
+
+    *in_quote_io = in_q;
+    *prev_escaped_io = odd_bs;
+    *prev_was_delim_io = prev_delim;
+}
+
+static void jrip_neon_index_stage1_slice(
+    const uint8_t *data,
+    size_t start,
+    size_t end,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+) {
+    /*
+     * Zero-false-positive simdjson-style byte classifier via two 16B vqtbl1q_u8 LUTs:
+     *   0x01: ' ' (0x20)
+     *   0x02: '\t' (0x09), '\n' (0x0A), '\r' (0x0D)
+     *   0x04: ',' (0x2C)
+     *   0x08: ':' (0x3A)
+     *   0x10: '[' (0x5B), ']' (0x5D), '{' (0x7B), '}' (0x7D)
+     */
+    static const uint8_t lo_cls[16] = {
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x0A, 0x10, 0x04, 0x12, 0x00, 0x00
+    };
+    static const uint8_t hi_cls[16] = {
+        0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    const uint8x16_t v_lo_cls = vld1q_u8(lo_cls);
+    const uint8x16_t v_hi_cls = vld1q_u8(hi_cls);
+    const uint8x16_t v_0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t v_op_bits = vdupq_n_u8(0x1Cu);
+    const uint8x16_t v_ws_bits = vdupq_n_u8(0x03u);
+    const uint8x16_t v_nl = vdupq_n_u8('\n');
+    const uint8x16_t v_q  = vdupq_n_u8('"');
+    const uint8x16_t v_bs = vdupq_n_u8('\\');
+
+    const uint32_t do_collect_s = (collect_offsets != 0 && out_structural_offsets != NULL && structural_cap > 0) ? 1u : 0u;
+    const uint32_t do_collect_nl = (collect_offsets != 0 && out_newline_offsets != NULL && newline_cap > 0) ? 1u : 0u;
+
+    uint64_t in_quote = 0;
+    uint64_t prev_escaped = 0;
+    uint64_t prev_was_delim = 1;
+
+    uint64_t nl_count = 0;
+    uint64_t nl_written = 0;
+    uint64_t s_count = 0;
+    uint64_t s_written = 0;
+    uint32_t truncated = 0;
+
+    size_t i = start;
+    while (i + 64 <= end) {
+        uint8x16_t b0 = vld1q_u8(data + i);
+        uint8x16_t b1 = vld1q_u8(data + i + 16);
+        uint8x16_t b2 = vld1q_u8(data + i + 32);
+        uint8x16_t b3 = vld1q_u8(data + i + 48);
+
+        uint8x16_t n0 = vceqq_u8(b0, v_nl);
+        uint8x16_t n1 = vceqq_u8(b1, v_nl);
+        uint8x16_t n2 = vceqq_u8(b2, v_nl);
+        uint8x16_t n3 = vceqq_u8(b3, v_nl);
+        uint64_t nl_mask = 0;
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(n0, n1), vorrq_u8(n2, n3))) != 0) {
+            nl_mask = neon_movemask_bulk(n0, n1, n2, n3);
+        }
+
+        uint8x16_t q0 = vceqq_u8(b0, v_q);
+        uint8x16_t q1 = vceqq_u8(b1, v_q);
+        uint8x16_t q2 = vceqq_u8(b2, v_q);
+        uint8x16_t q3 = vceqq_u8(b3, v_q);
+        uint64_t q_mask = 0;
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(q0, q1), vorrq_u8(q2, q3))) != 0) {
+            q_mask = neon_movemask_bulk(q0, q1, q2, q3);
+        }
+
+        uint8x16_t s0 = vceqq_u8(b0, v_bs);
+        uint8x16_t s1 = vceqq_u8(b1, v_bs);
+        uint8x16_t s2 = vceqq_u8(b2, v_bs);
+        uint8x16_t s3 = vceqq_u8(b3, v_bs);
+        uint64_t bs_mask = 0;
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3))) != 0) {
+            bs_mask = neon_movemask_bulk(s0, s1, s2, s3);
+        }
+
+        const uint64_t saved_q = in_quote;
+        const uint64_t saved_bs = prev_escaped;
+        const uint64_t saved_delim = prev_was_delim;
+
+        uint64_t escaped = 0;
+        if (bs_mask != 0 || prev_escaped != 0) {
+            escaped = find_escaped_64(bs_mask, &prev_escaped);
+        }
+        const uint64_t unescaped_q = q_mask & ~escaped;
+        const uint64_t post_in_quote = prefix_xor_64(unescaped_q) ^ (in_quote ? ~0ULL : 0ULL);
+
+        if (__builtin_expect(((nl_mask & (post_in_quote | escaped)) | (bs_mask & ~post_in_quote)) != 0, 0)) {
+            in_quote = saved_q;
+            prev_escaped = saved_bs;
+            prev_was_delim = saved_delim;
+            jrip_stage1_scalar_range(
+                data, i, i + 64, include_scalars,
+                do_collect_s, out_structural_offsets, structural_cap,
+                do_collect_nl, out_newline_offsets, newline_cap,
+                &in_quote, &prev_escaped, &prev_was_delim,
+                &nl_count, &nl_written, &s_count, &s_written, &truncated
+            );
+            i += 64;
+            continue;
+        }
+
+        const uint64_t pre_in_quote = post_in_quote ^ unescaped_q;
+        in_quote = (post_in_quote >> 63) & 1ULL;
+
+        /* Skip LUT classification entirely when all 64 bytes are inside string literals (except `\n`). */
+        uint64_t struct_mask = nl_mask;
+        if (include_scalars != 0 || (~pre_in_quote) != 0) {
+            uint8x16_t c0 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b0, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b0, 4)));
+            uint8x16_t c1 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b1, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b1, 4)));
+            uint8x16_t c2 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b2, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b2, 4)));
+            uint8x16_t c3 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b3, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b3, 4)));
+
+            uint64_t op_mask = neon_movemask_bulk(
+                vtstq_u8(c0, v_op_bits),
+                vtstq_u8(c1, v_op_bits),
+                vtstq_u8(c2, v_op_bits),
+                vtstq_u8(c3, v_op_bits)
+            );
+            struct_mask |= ((op_mask | unescaped_q) & ~pre_in_quote);
+
+            if (include_scalars != 0) {
+                uint64_t ws_mask = neon_movemask_bulk(
+                    vtstq_u8(c0, v_ws_bits),
+                    vtstq_u8(c1, v_ws_bits),
+                    vtstq_u8(c2, v_ws_bits),
+                    vtstq_u8(c3, v_ws_bits)
+                );
+                uint64_t delim = (op_mask | ws_mask) & ~pre_in_quote;
+                uint64_t follows_delim = (delim << 1) | prev_was_delim;
+                uint64_t scalar_bytes = ~(op_mask | ws_mask | unescaped_q | pre_in_quote);
+                struct_mask |= (scalar_bytes & follows_delim);
+                prev_was_delim = (delim >> 63) & 1ULL;
+            }
+        }
+
+        if (nl_mask != 0) {
+            if (!do_collect_nl) {
+                nl_count += (uint64_t)__builtin_popcountll(nl_mask);
+            } else {
+                uint64_t nm = nl_mask;
+                nl_count += (uint64_t)__builtin_popcountll(nm);
+                while (nm != 0) {
+                    unsigned tz = (unsigned)__builtin_ctzll(nm);
+                    if (nl_written < newline_cap) {
+                        out_newline_offsets[nl_written++] = (uint64_t)(i + tz);
+                    } else {
+                        truncated = 1;
+                    }
+                    nm &= (nm - 1);
+                }
+            }
+        }
+
+        if (struct_mask != 0) {
+            if (!do_collect_s) {
+                s_count += (uint64_t)__builtin_popcountll(struct_mask);
+            } else {
+                uint64_t sm = struct_mask;
+                s_count += (uint64_t)__builtin_popcountll(sm);
+                while (sm != 0) {
+                    unsigned tz = (unsigned)__builtin_ctzll(sm);
+                    if (s_written < structural_cap) {
+                        out_structural_offsets[s_written++] = (uint64_t)(i + tz);
+                    } else {
+                        truncated = 1;
+                    }
+                    sm &= (sm - 1);
+                }
+            }
+        }
+
+        i += 64;
+    }
+
+    if (i < end) {
+        jrip_stage1_scalar_range(
+            data, i, end, include_scalars,
+            do_collect_s, out_structural_offsets, structural_cap,
+            do_collect_nl, out_newline_offsets, newline_cap,
+            &in_quote, &prev_escaped, &prev_was_delim,
+            &nl_count, &nl_written, &s_count, &s_written, &truncated
+        );
+    }
+
+    out_res->newline_count = nl_count;
+    out_res->newlines_written = nl_written;
+    out_res->structural_count = s_count;
+    out_res->structurals_written = s_written;
+    out_res->truncated = truncated;
+}
+
+void jrip_neon_index_stage1(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+) {
+    jrip_neon_index_stage1_slice(
+        data, 0, len, include_scalars, collect_offsets,
+        out_structural_offsets, structural_cap,
+        out_newline_offsets, newline_cap,
+        out_res
+    );
+}
+
+void jrip_neon_index_stage1_mt(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+) {
+    uint32_t num_threads = jrip_neon_pcore_count();
+    if (len < JRIP_MT_MIN_BYTES || num_threads <= 1) {
+        jrip_neon_index_stage1(
+            data, len, include_scalars, collect_offsets,
+            out_structural_offsets, structural_cap,
+            out_newline_offsets, newline_cap,
+            out_res
+        );
+        return;
+    }
+
+    const int do_collect_s = (collect_offsets != 0 && out_structural_offsets != NULL && structural_cap > 0);
+    const int do_collect_nl = (collect_offsets != 0 && out_newline_offsets != NULL && newline_cap > 0);
+
+    pthread_mutex_lock(&g_mt_mutex);
+
+    uint32_t needed_workers = num_threads - 1;
+    while (g_pool_threads < needed_workers) {
+        uint32_t idx = g_pool_threads + 1;
+        g_slots[idx].worker_idx = idx;
+        g_slots[idx].seen_gen = g_generation;
+        pthread_t th;
+        if (pthread_create(&th, NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
+            num_threads = g_pool_threads + 1;
+            break;
+        }
+        pthread_detach(th);
+        g_pool_threads++;
+    }
+
+    if (num_threads <= 1) {
+        pthread_mutex_unlock(&g_mt_mutex);
+        jrip_neon_index_stage1(
+            data, len, include_scalars, collect_offsets,
+            out_structural_offsets, structural_cap,
+            out_newline_offsets, newline_cap,
+            out_res
+        );
+        return;
+    }
+
+    /* Partition [0, len) on newline boundaries so every worker starts at exact state (0, 0, delim=1). */
+    size_t bounds[JRIP_MAX_WORKERS + 1];
+    bounds[0] = 0;
+    bounds[num_threads] = len;
+    for (uint32_t w = 1; w < num_threads; ++w) {
+        size_t target = (len / num_threads) * (size_t)w;
+        if (target < bounds[w - 1]) target = bounds[w - 1];
+        if (target >= len) {
+            bounds[w] = len;
+            continue;
+        }
+        const void *nl = memchr(data + target, '\n', len - target);
+        bounds[w] = (nl != NULL) ? ((size_t)((const uint8_t *)nl - data) + 1u) : len;
+    }
+
+    size_t init_s_cap = 0;
+    if (do_collect_s) {
+        init_s_cap = (structural_cap / num_threads) * 2u;
+        if (init_s_cap < 16384u) init_s_cap = 16384u;
+        if (init_s_cap > structural_cap) init_s_cap = structural_cap;
+    }
+    size_t init_nl_cap = 0;
+    if (do_collect_nl) {
+        init_nl_cap = (newline_cap / num_threads) * 2u;
+        if (init_nl_cap < 8192u) init_nl_cap = 8192u;
+        if (init_nl_cap > newline_cap) init_nl_cap = newline_cap;
+    }
+
+    for (uint32_t w = 0; w < num_threads; ++w) {
+        JripMtSlot *slot = &g_slots[w];
+        slot->data = data;
+        slot->start = bounds[w];
+        slot->end = bounds[w + 1];
+        slot->total_len = len;
+        slot->is_multi = 2u;
+        slot->collect_matches = include_scalars;
+        slot->collect_newlines = (do_collect_s || do_collect_nl) ? 1u : 0u;
+        memset(&slot->res, 0, sizeof(slot->res));
+
+        if (do_collect_s && ensure_scratch_buf(&slot->m_buf, &slot->m_cap, init_s_cap) != 0) {
+            pthread_mutex_unlock(&g_mt_mutex);
+            jrip_neon_index_stage1(data, len, include_scalars, collect_offsets, out_structural_offsets, structural_cap, out_newline_offsets, newline_cap, out_res);
+            return;
+        }
+        if (do_collect_nl && ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, init_nl_cap) != 0) {
+            pthread_mutex_unlock(&g_mt_mutex);
+            jrip_neon_index_stage1(data, len, include_scalars, collect_offsets, out_structural_offsets, structural_cap, out_newline_offsets, newline_cap, out_res);
+            return;
+        }
+    }
+    for (uint32_t w = num_threads; w <= g_pool_threads; ++w) {
+        g_slots[w].data = NULL;
+        g_slots[w].start = 0;
+        g_slots[w].end = 0;
+    }
+
+    pthread_mutex_lock(&g_work_mutex);
+    g_active_workers = g_pool_threads;
+    g_workers_done = 0;
+    g_generation++;
+    pthread_cond_broadcast(&g_work_cv);
+    pthread_mutex_unlock(&g_work_mutex);
+
+    JripMtSlot *slot0 = &g_slots[0];
+    if (slot0->end > slot0->start) {
+        jrip_stage1_result_t sres;
+        jrip_neon_index_stage1_slice(
+            slot0->data, slot0->start, slot0->end,
+            slot0->collect_matches,
+            slot0->collect_newlines,
+            do_collect_s ? slot0->m_buf : NULL,
+            do_collect_s ? slot0->m_cap : 0,
+            do_collect_nl ? slot0->nl_buf : NULL,
+            do_collect_nl ? slot0->nl_cap : 0,
+            &sres
+        );
+        slot0->res.newline_count = sres.newline_count;
+        slot0->res.newlines_written = sres.newlines_written;
+        slot0->res.match_count = sres.structural_count;
+        slot0->res.matches_written = sres.structurals_written;
+        slot0->res.truncated = sres.truncated;
+    }
+
+    pthread_mutex_lock(&g_work_mutex);
+    while (g_workers_done < g_active_workers) {
+        pthread_cond_wait(&g_done_cv, &g_work_mutex);
+    }
+    pthread_mutex_unlock(&g_work_mutex);
+
+    for (uint32_t w = 0; w < num_threads; ++w) {
+        JripMtSlot *slot = &g_slots[w];
+        if (!slot->res.truncated) continue;
+        int need_retry = 0;
+        if (do_collect_s && slot->res.match_count > slot->m_cap) {
+            if (ensure_scratch_buf(&slot->m_buf, &slot->m_cap, (size_t)slot->res.match_count) == 0) need_retry = 1;
+        }
+        if (do_collect_nl && slot->res.newline_count > slot->nl_cap) {
+            if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, (size_t)slot->res.newline_count) == 0) need_retry = 1;
+        }
+        if (need_retry && slot->end > slot->start) {
+            jrip_stage1_result_t sres;
+            jrip_neon_index_stage1_slice(
+                slot->data, slot->start, slot->end,
+                slot->collect_matches,
+                slot->collect_newlines,
+                do_collect_s ? slot->m_buf : NULL,
+                do_collect_s ? slot->m_cap : 0,
+                do_collect_nl ? slot->nl_buf : NULL,
+                do_collect_nl ? slot->nl_cap : 0,
+                &sres
+            );
+            slot->res.newline_count = sres.newline_count;
+            slot->res.newlines_written = sres.newlines_written;
+            slot->res.match_count = sres.structural_count;
+            slot->res.matches_written = sres.structurals_written;
+            slot->res.truncated = sres.truncated;
+        }
+    }
+
+    uint64_t total_nl = 0, nl_written = 0, total_s = 0, s_written = 0;
+    uint32_t truncated = 0;
+    for (uint32_t w = 0; w < num_threads; ++w) {
+        const JripMtSlot *slot = &g_slots[w];
+        total_nl += slot->res.newline_count;
+        total_s += slot->res.match_count;
+        if (slot->res.truncated) truncated = 1;
+        if (do_collect_nl && slot->res.newlines_written > 0) {
+            size_t avail = (nl_written < newline_cap) ? (newline_cap - (size_t)nl_written) : 0;
+            size_t to_copy = (size_t)slot->res.newlines_written;
+            if (to_copy > avail) { to_copy = avail; truncated = 1; }
+            if (to_copy > 0) {
+                memcpy(out_newline_offsets + nl_written, slot->nl_buf, to_copy * sizeof(uint64_t));
+                nl_written += (uint64_t)to_copy;
+            }
+        }
+        if (do_collect_s && slot->res.matches_written > 0) {
+            size_t avail = (s_written < structural_cap) ? (structural_cap - (size_t)s_written) : 0;
+            size_t to_copy = (size_t)slot->res.matches_written;
+            if (to_copy > avail) { to_copy = avail; truncated = 1; }
+            if (to_copy > 0) {
+                memcpy(out_structural_offsets + s_written, slot->m_buf, to_copy * sizeof(uint64_t));
+                s_written += (uint64_t)to_copy;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&g_mt_mutex);
+
+    out_res->newline_count = total_nl;
+    out_res->newlines_written = nl_written;
+    out_res->structural_count = total_s;
+    out_res->structurals_written = s_written;
+    out_res->truncated = truncated;
+}
+
 #else
 
 /* Fallback stubs if compiled without aarch64 */
@@ -1781,6 +2366,42 @@ void jrip_neon_scan_multi_mt(
         collect_newlines, out_newline_offsets, newline_cap,
         collect_matches, out_matches, match_cap,
         out_pattern_counts, out_res
+    );
+}
+
+void jrip_neon_index_stage1(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+) {
+    (void)data; (void)len; (void)include_scalars; (void)collect_offsets;
+    (void)out_structural_offsets; (void)structural_cap;
+    (void)out_newline_offsets; (void)newline_cap;
+    memset(out_res, 0, sizeof(*out_res));
+}
+
+void jrip_neon_index_stage1_mt(
+    const uint8_t *data,
+    size_t len,
+    uint32_t include_scalars,
+    uint32_t collect_offsets,
+    uint64_t *out_structural_offsets,
+    size_t structural_cap,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    jrip_stage1_result_t *out_res
+) {
+    jrip_neon_index_stage1(
+        data, len, include_scalars, collect_offsets,
+        out_structural_offsets, structural_cap,
+        out_newline_offsets, newline_cap,
+        out_res
     );
 }
 

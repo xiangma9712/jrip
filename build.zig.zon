@@ -1,0 +1,15 @@
+.{
+    .name = .jrip,
+    .version = "0.1.0",
+    .fingerprint = 0xc690d597caa38c0e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}

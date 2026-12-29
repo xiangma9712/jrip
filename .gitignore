@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+*.o
+*.a
+*.dylib
+*.jsonl
+.DS_Store

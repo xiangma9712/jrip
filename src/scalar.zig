@@ -1,0 +1,216 @@
+const std = @import("std");
+const types = @import("types.zig");
+
+/// Sequential CPU baseline scanner.
+///
+/// Serves both as:
+/// 1. The clean Baseline for throughput/latency comparison against SIMD/NEON/Metal.
+/// 2. The exact ground-truth oracle for Phase 1 (raw byte scan) and Phase 2
+///    (quote & backslash-parity aware scan).
+pub fn scan(data: []const u8, opts: types.ScanOptions, out: types.ScanOutput) types.ScanStats {
+    var stats = types.ScanStats{
+        .bytes_scanned = data.len,
+        .engine_used = .scalar,
+    };
+
+    const pat = opts.pattern;
+    const pat_len = pat.len;
+    const collect_nl = opts.collect_newlines and out.newline_offsets.len > 0;
+    const collect_m = opts.collect_matches and out.match_offsets.len > 0;
+
+    if (opts.quote_mode == .any) {
+        scanPhase1(data, pat, collect_nl, collect_m, out, &stats);
+    } else {
+        scanPhase2(data, pat, opts.quote_mode, collect_nl, collect_m, out, &stats);
+    }
+
+    _ = pat_len;
+    return stats;
+}
+
+fn scanPhase1(
+    data: []const u8,
+    pat: []const u8,
+    collect_nl: bool,
+    collect_m: bool,
+    out: types.ScanOutput,
+    stats: *types.ScanStats,
+) void {
+    const pat_len = pat.len;
+    const first_byte: u8 = if (pat_len > 0) pat[0] else 0;
+    const last_byte: u8 = if (pat_len > 0) pat[pat_len - 1] else 0;
+
+    var nl_count: u64 = 0;
+    var nl_written: u64 = 0;
+    var m_count: u64 = 0;
+    var m_written: u64 = 0;
+    var truncated = false;
+
+    for (data, 0..) |b, i| {
+        if (b == '\n') {
+            if (collect_nl) {
+                if (nl_written < out.newline_offsets.len) {
+                    out.newline_offsets[@intCast(nl_written)] = @intCast(i);
+                    nl_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            nl_count += 1;
+        }
+        if (pat_len > 0 and b == first_byte and i + pat_len <= data.len) {
+            if (pat_len == 1 or (data[i + pat_len - 1] == last_byte and std.mem.eql(u8, data[i .. i + pat_len], pat))) {
+                if (collect_m) {
+                    if (m_written < out.match_offsets.len) {
+                        out.match_offsets[@intCast(m_written)] = @intCast(i);
+                        m_written += 1;
+                    } else {
+                        truncated = true;
+                    }
+                }
+                m_count += 1;
+            }
+        }
+    }
+
+    stats.newline_count = nl_count;
+    stats.newlines_written = nl_written;
+    stats.match_count = m_count;
+    stats.matches_written = m_written;
+    stats.truncated = truncated;
+}
+
+fn scanPhase2(
+    data: []const u8,
+    pat: []const u8,
+    quote_mode: types.QuoteMode,
+    collect_nl: bool,
+    collect_m: bool,
+    out: types.ScanOutput,
+    stats: *types.ScanStats,
+) void {
+    const pat_len = pat.len;
+    const first_byte: u8 = if (pat_len > 0) pat[0] else 0;
+    const last_byte: u8 = if (pat_len > 0) pat[pat_len - 1] else 0;
+
+    var in_quote = false;
+    var odd_backslash = false;
+
+    var nl_count: u64 = 0;
+    var nl_written: u64 = 0;
+    var m_count: u64 = 0;
+    var m_written: u64 = 0;
+    var truncated = false;
+
+    for (data, 0..) |b, i| {
+        // Record quote state *before* consuming byte `i`.
+        // Note: a structural opening `"` starts at the boundary of a string; we evaluate
+        // matches against the pre-byte `in_quote` state, except when matching an opening `"`
+        // pattern outside strings (e.g., searching for `"input_tokens"` outside strings).
+        const pre_in_quote = in_quote;
+
+        if (b == '\n') {
+            if (collect_nl) {
+                if (nl_written < out.newline_offsets.len) {
+                    out.newline_offsets[@intCast(nl_written)] = @intCast(i);
+                    nl_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            nl_count += 1;
+            // In JSONL, each line is an independent JSON document; reset quote state on newline
+            // so malformed records never poison subsequent lines.
+            in_quote = false;
+            odd_backslash = false;
+            continue;
+        }
+
+        if (pat_len > 0 and b == first_byte and i + pat_len <= data.len) {
+            const want_match = switch (quote_mode) {
+                .any => true,
+                .outside_string => !pre_in_quote,
+                .inside_string => pre_in_quote,
+            };
+            if (want_match and (pat_len == 1 or (data[i + pat_len - 1] == last_byte and std.mem.eql(u8, data[i .. i + pat_len], pat)))) {
+                if (collect_m) {
+                    if (m_written < out.match_offsets.len) {
+                        out.match_offsets[@intCast(m_written)] = @intCast(i);
+                        m_written += 1;
+                    } else {
+                        truncated = true;
+                    }
+                }
+                m_count += 1;
+            }
+        }
+
+        if (b == '\\') {
+            if (in_quote) {
+                odd_backslash = !odd_backslash;
+            } else {
+                odd_backslash = false;
+            }
+        } else if (b == '"') {
+            if (!odd_backslash) {
+                in_quote = !in_quote;
+            }
+            odd_backslash = false;
+        } else {
+            odd_backslash = false;
+        }
+    }
+
+    stats.newline_count = nl_count;
+    stats.newlines_written = nl_written;
+    stats.match_count = m_count;
+    stats.matches_written = m_written;
+    stats.truncated = truncated;
+}
+
+test "scalar Phase 1 counts newlines and pattern offsets" {
+    const sample =
+        "{\"type\":\"msg\",\"input_tokens\":100}\n" ++
+        "{\"type\":\"tool\",\"text\":\"fake \\\"input_tokens\\\":999\"}\n" ++
+        "{\"type\":\"msg\",\"input_tokens\":250}\n";
+
+    var nl_buf: [16]u64 = undefined;
+    var m_buf: [16]u64 = undefined;
+    const stats = scan(sample, .{
+        .engine = .scalar,
+        .quote_mode = .any,
+        .pattern = "input_tokens",
+        .collect_newlines = true,
+        .collect_matches = true,
+    }, .{
+        .newline_offsets = &nl_buf,
+        .match_offsets = &m_buf,
+    });
+
+    try std.testing.expectEqual(@as(u64, 3), stats.newline_count);
+    try std.testing.expectEqual(@as(u64, 3), stats.match_count);
+    try std.testing.expectEqual(@as(u64, 3), stats.newlines_written);
+    try std.testing.expectEqual(@as(u64, 3), stats.matches_written);
+}
+
+test "scalar Phase 2 distinguishes escaped quotes and inside/outside strings" {
+    const sample =
+        "{\"key\":\"hello \\\"secret\\\" \\\\\",\"key\":1}\n";
+    var m_out: [8]u64 = undefined;
+    var m_in: [8]u64 = undefined;
+
+    const s_out = scan(sample, .{
+        .engine = .scalar,
+        .quote_mode = .outside_string,
+        .pattern = "\"key\"",
+    }, .{ .match_offsets = &m_out });
+
+    const s_in = scan(sample, .{
+        .engine = .scalar,
+        .quote_mode = .inside_string,
+        .pattern = "secret",
+    }, .{ .match_offsets = &m_in });
+
+    try std.testing.expectEqual(@as(u64, 2), s_out.match_count);
+    try std.testing.expectEqual(@as(u64, 1), s_in.match_count);
+}

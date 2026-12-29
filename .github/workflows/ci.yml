@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test --summary all
+      - run: zig build -Doptimize=ReleaseFast
+      - run: zig build -Dtarget=aarch64-macos -Dneon=true -Dmetal=false -Doptimize=ReleaseFast
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test --summary all
+      - run: zig build -Doptimize=ReleaseFast
+      - run: ./zig-out/bin/jrip info
+      - run: ./zig-out/bin/jrip gen --out /tmp/ci_test.jsonl --size-mb 4
+      - run: ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --iters 3 --markdown

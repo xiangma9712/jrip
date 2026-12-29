@@ -1,0 +1,667 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const jrip = @import("jrip");
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buf: [64 * 1024]u8 = undefined;
+    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_fw.interface;
+    defer out.flush() catch {};
+
+    if (args.len < 2 or isHelp(args[1])) {
+        try printUsage(out);
+        return;
+    }
+
+    const cmd = args[1];
+    const rest = args[2..];
+
+    if (std.mem.eql(u8, cmd, "info")) {
+        try cmdInfo(out);
+    } else if (std.mem.eql(u8, cmd, "scan")) {
+        try cmdScan(gpa, out, rest);
+    } else if (std.mem.eql(u8, cmd, "count")) {
+        try cmdCount(gpa, out, rest);
+    } else if (std.mem.eql(u8, cmd, "bench")) {
+        try cmdBench(gpa, out, rest);
+    } else if (std.mem.eql(u8, cmd, "gen")) {
+        try cmdGen(gpa, io, out, rest);
+    } else {
+        std.debug.print("Unknown subcommand: {s}\n\n", .{cmd});
+        try printUsage(out);
+        std.process.exit(1);
+    }
+}
+
+fn isHelp(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "help");
+}
+
+fn printUsage(w: *Io.Writer) !void {
+    try w.writeAll(
+        \\jrip — Apple Silicon Unified Memory JSONL High-Speed Scanner
+        \\
+        \\USAGE:
+        \\  jrip info
+        \\  jrip scan  <pattern> <files...> [options]
+        \\  jrip count <files...> [options]
+        \\  jrip bench <files...> [options]
+        \\  jrip gen   --out <path> --size-mb <N>
+        \\
+        \\COMMON OPTIONS:
+        \\  --engine <auto|scalar|simd|neon|metal>  Execution backend (default: auto)
+        \\  --quote  <any|outside|inside>           Phase 1 (any) or Phase 2 quote filter
+        \\  --gpu-threshold <bytes>                 Auto CPU/GPU crossover threshold (default: 4194304)
+        \\  --cold                                  Request cold-cache reads (F_NOCACHE / DONTNEED)
+        \\
+        \\SCAN OPTIONS:
+        \\  --offsets                               Print matched byte offsets
+        \\  --lines                                 Print Filter-First enclosing JSONL lines
+        \\  --limit <N>                             Max hits to print (default: 50)
+        \\
+        \\BENCH OPTIONS:
+        \\  --pattern <str>                         Pattern to match (default: "input_tokens")
+        \\  --iters <N>                             Measured iterations per engine (default: 10)
+        \\  --warmup <N>                            Warmup runs for hot mode (default: 2)
+        \\  --collect-newlines                      Also extract every newline offset
+        \\  --markdown                              Output benchmark results as Markdown table
+        \\
+    );
+}
+
+fn cmdInfo(w: *Io.Writer) !void {
+    const metal_ok = jrip.metal.isAvailable();
+    try w.print(
+        \\jrip v0.1.0
+        \\  arch:            {s}
+        \\  os:              {s}
+        \\  vm_page_size:    {d} bytes
+        \\  arm64_neon:      {s}
+        \\  metal_gpu:       {s} ({s})
+        \\  default_gpu_thr: {d} bytes ({d} MiB)
+        \\
+    , .{
+        @tagName(builtin.cpu.arch),
+        @tagName(builtin.os.tag),
+        jrip.mmap.hostPageSize(),
+        if (jrip.simd.hasHardwareNeon()) "enabled" else "unavailable (using portable SIMD)",
+        if (metal_ok) "available" else "unavailable",
+        jrip.metal.deviceName(),
+        jrip.types.default_gpu_threshold_bytes,
+        jrip.types.default_gpu_threshold_bytes / (1024 * 1024),
+    });
+}
+
+fn cmdScan(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
+    var engine: jrip.Engine = .auto;
+    var quote_mode: jrip.QuoteMode = .any;
+    var gpu_threshold: usize = jrip.types.default_gpu_threshold_bytes;
+    var cold = false;
+    var show_offsets = false;
+    var show_lines = false;
+    var limit: usize = 50;
+
+    var positional: std.ArrayList([]const u8) = .empty;
+    defer positional.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--engine") and i + 1 < args.len) {
+            i += 1;
+            engine = jrip.Engine.parse(args[i]) orelse return error.InvalidEngine;
+        } else if (std.mem.eql(u8, a, "--quote") and i + 1 < args.len) {
+            i += 1;
+            quote_mode = jrip.QuoteMode.parse(args[i]) orelse return error.InvalidQuoteMode;
+        } else if (std.mem.eql(u8, a, "--gpu-threshold") and i + 1 < args.len) {
+            i += 1;
+            gpu_threshold = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--limit") and i + 1 < args.len) {
+            i += 1;
+            limit = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--cold")) {
+            cold = true;
+        } else if (std.mem.eql(u8, a, "--offsets")) {
+            show_offsets = true;
+        } else if (std.mem.eql(u8, a, "--lines")) {
+            show_lines = true;
+        } else if (isHelp(a)) {
+            try printUsage(w);
+            return;
+        } else {
+            try positional.append(gpa, a);
+        }
+    }
+
+    if (positional.items.len < 2) {
+        std.debug.print("Usage: jrip scan <pattern> <files...> [options]\n", .{});
+        std.process.exit(1);
+    }
+
+    const pattern = positional.items[0];
+    const files = positional.items[1..];
+
+    var total_bytes: u64 = 0;
+    var total_newlines: u64 = 0;
+    var total_matches: u64 = 0;
+    var total_ns: u64 = 0;
+    var printed: usize = 0;
+    var last_engine: jrip.Engine = engine;
+
+    for (files) |path| {
+        var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
+        defer mapped.close();
+
+        var res = try jrip.scanBufferOwned(gpa, mapped.data(), mapped.mapped_len, .{
+            .engine = engine,
+            .quote_mode = quote_mode,
+            .pattern = pattern,
+            .collect_newlines = false,
+            .collect_matches = show_offsets or show_lines,
+            .gpu_threshold_bytes = gpu_threshold,
+        });
+        defer res.deinit();
+
+        total_bytes += res.stats.bytes_scanned;
+        total_newlines += res.stats.newline_count;
+        total_matches += res.stats.match_count;
+        total_ns += res.stats.elapsed_ns;
+        last_engine = res.stats.engine_used;
+
+        if (show_offsets or show_lines) {
+            for (res.match_offsets) |off| {
+                if (printed >= limit) break;
+                if (show_lines) {
+                    const line = jrip.extractEnclosingLine(mapped.data(), @intCast(off));
+                    if (show_offsets) {
+                        try w.print("{s}:{d}: {s}\n", .{ path, off, line });
+                    } else {
+                        try w.print("{s}\n", .{line});
+                    }
+                } else {
+                    try w.print("{s}:{d}\n", .{ path, off });
+                }
+                printed += 1;
+            }
+        }
+    }
+
+    const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
+    const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
+    try w.print(
+        "summary: files={d} bytes={d} lines={d} matches={d} engine={s} elapsed={d:.3}ms throughput={d:.2} GB/s\n",
+        .{ files.len, total_bytes, total_newlines, total_matches, last_engine.name(), sec * 1000.0, gbps },
+    );
+}
+
+fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
+    var engine: jrip.Engine = .auto;
+    var pattern: []const u8 = "";
+    var cold = false;
+    var use_batch = false;
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--engine") and i + 1 < args.len) {
+            i += 1;
+            engine = jrip.Engine.parse(args[i]) orelse return error.InvalidEngine;
+        } else if (std.mem.eql(u8, a, "--pattern") and i + 1 < args.len) {
+            i += 1;
+            pattern = args[i];
+        } else if (std.mem.eql(u8, a, "--cold")) {
+            cold = true;
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            use_batch = true;
+        } else {
+            try files.append(gpa, a);
+        }
+    }
+
+    if (files.items.len == 0) {
+        std.debug.print("Usage: jrip count <files...> [--pattern <pat>] [--engine <e>] [--batch]\n", .{});
+        std.process.exit(1);
+    }
+
+    var total_bytes: u64 = 0;
+    var total_nl: u64 = 0;
+    var total_m: u64 = 0;
+    var total_ns: u64 = 0;
+
+    if (use_batch and files.items.len > 1) {
+        var arena_batch = try jrip.BatchArena.init(gpa, 32 * 1024 * 1024);
+        defer arena_batch.deinit();
+
+        for (files.items, 0..) |path, fidx| {
+            var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
+            defer mapped.close();
+
+            if (mapped.len > arena_batch.capacity() / 2) {
+                const st = try jrip.scanBuffer(gpa, mapped.data(), mapped.mapped_len, .{
+                    .engine = engine,
+                    .pattern = pattern,
+                    .collect_newlines = false,
+                    .collect_matches = false,
+                }, .{});
+                total_bytes += st.bytes_scanned;
+                total_nl += st.newline_count;
+                total_m += st.match_count;
+                total_ns += st.elapsed_ns;
+                continue;
+            }
+
+            if (!(try arena_batch.tryAppendBytes(fidx, mapped.data()))) {
+                const st = try jrip.scanBuffer(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), .{
+                    .engine = engine,
+                    .pattern = pattern,
+                    .collect_newlines = false,
+                    .collect_matches = false,
+                }, .{});
+                total_bytes += st.bytes_scanned;
+                total_nl += st.newline_count;
+                total_m += st.match_count;
+                total_ns += st.elapsed_ns;
+                arena_batch.reset();
+                _ = try arena_batch.tryAppendBytes(fidx, mapped.data());
+            }
+        }
+        if (arena_batch.used > 0) {
+            const st = try jrip.scanBuffer(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), .{
+                .engine = engine,
+                .pattern = pattern,
+                .collect_newlines = false,
+                .collect_matches = false,
+            }, .{});
+            total_bytes += st.bytes_scanned;
+            total_nl += st.newline_count;
+            total_m += st.match_count;
+            total_ns += st.elapsed_ns;
+        }
+    } else {
+        for (files.items) |path| {
+            var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
+            defer mapped.close();
+            const st = try jrip.scanBuffer(gpa, mapped.data(), mapped.mapped_len, .{
+                .engine = engine,
+                .pattern = pattern,
+                .collect_newlines = false,
+                .collect_matches = false,
+            }, .{});
+            total_bytes += st.bytes_scanned;
+            total_nl += st.newline_count;
+            total_m += st.match_count;
+            total_ns += st.elapsed_ns;
+        }
+    }
+
+    const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
+    const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
+    try w.print(
+        "files={d} bytes={d} newlines={d} matches={d} elapsed={d:.3}ms throughput={d:.2} GB/s\n",
+        .{ files.items.len, total_bytes, total_nl, total_m, sec * 1000.0, gbps },
+    );
+}
+
+const EngineBenchRow = struct {
+    engine: jrip.Engine,
+    bytes: u64,
+    newlines: u64,
+    matches: u64,
+    p50_ns: u64,
+    p99_ns: u64,
+    min_ns: u64,
+    gpu_p50_ns: u64,
+    verified: bool,
+};
+
+fn percentile(sorted_ns: []const u64, p: f64) u64 {
+    if (sorted_ns.len == 0) return 0;
+    const idx_f = @floor((@as(f64, @floatFromInt(sorted_ns.len - 1))) * p);
+    const idx: usize = @intFromFloat(@max(0.0, idx_f));
+    return sorted_ns[@min(idx, sorted_ns.len - 1)];
+}
+
+fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
+    var pattern: []const u8 = "\"input_tokens\"";
+    var iters: usize = 10;
+    var warmup: usize = 2;
+    var cold = false;
+    var collect_nl = false;
+    var markdown = false;
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--pattern") and i + 1 < args.len) {
+            i += 1;
+            pattern = args[i];
+        } else if (std.mem.eql(u8, a, "--iters") and i + 1 < args.len) {
+            i += 1;
+            iters = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+        } else if (std.mem.eql(u8, a, "--warmup") and i + 1 < args.len) {
+            i += 1;
+            warmup = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--cold")) {
+            cold = true;
+        } else if (std.mem.eql(u8, a, "--collect-newlines")) {
+            collect_nl = true;
+        } else if (std.mem.eql(u8, a, "--markdown")) {
+            markdown = true;
+        } else {
+            try files.append(gpa, a);
+        }
+    }
+
+    if (files.items.len == 0) {
+        std.debug.print("Usage: jrip bench <files...> [--pattern <pat>] [--iters N] [--cold] [--markdown]\n", .{});
+        std.process.exit(1);
+    }
+
+    // Build engine list for this hardware platform
+    var engines: std.ArrayList(jrip.Engine) = .empty;
+    defer engines.deinit(gpa);
+    try engines.append(gpa, .scalar);
+    try engines.append(gpa, .simd);
+    if (jrip.simd.hasHardwareNeon()) {
+        try engines.append(gpa, .neon);
+    }
+    if (jrip.metal.isAvailable()) {
+        try engines.append(gpa, .metal);
+    }
+
+    // Measure total bytes across input files
+    var total_bytes: u64 = 0;
+    for (files.items) |p| {
+        var mf = try jrip.MappedFile.open(p, .{ .cold_hint = cold });
+        total_bytes += mf.len;
+        mf.close();
+    }
+
+    // Allocate reusable output buffers once so benchmark measures pure scan throughput
+    const nl_cap: usize = if (collect_nl) @max(@as(usize, @intCast(total_bytes / 16)), 65536) else 0;
+    const m_cap: usize = @max(@as(usize, @intCast(total_bytes / 64)), 65536);
+    const nl_buf: []u64 = if (nl_cap > 0) try gpa.alloc(u64, nl_cap) else &.{};
+    defer if (nl_cap > 0) gpa.free(nl_buf);
+    const m_buf = try gpa.alloc(u64, m_cap);
+    defer gpa.free(m_buf);
+
+    var ref_nl: u64 = 0;
+    var ref_m: u64 = 0;
+    var ref_first_hash: u64 = 0;
+
+    var rows: std.ArrayList(EngineBenchRow) = .empty;
+    defer rows.deinit(gpa);
+
+    const times = try gpa.alloc(u64, iters);
+    defer gpa.free(times);
+    const gpu_times = try gpa.alloc(u64, iters);
+    defer gpa.free(gpu_times);
+
+    for (engines.items) |eng| {
+        const opts = jrip.ScanOptions{
+            .engine = eng,
+            .pattern = pattern,
+            .collect_newlines = collect_nl,
+            .collect_matches = pattern.len > 0,
+            .sort_gpu_offsets = true,
+        };
+
+        // Warmup (for hot mode only; also warms Metal command queue / shaders)
+        if (!cold) {
+            for (0..warmup) |_| {
+                for (files.items) |p| {
+                    var mf = try jrip.MappedFile.open(p, .{ .cold_hint = false });
+                    defer mf.close();
+                    _ = mf.warmPages();
+                    _ = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
+                        .newline_offsets = nl_buf,
+                        .match_offsets = m_buf,
+                    });
+                }
+            }
+        }
+
+        var last_nl: u64 = 0;
+        var last_m: u64 = 0;
+        var last_hash: u64 = 0;
+
+        for (0..iters) |it| {
+            var iter_ns: u64 = 0;
+            var iter_gpu_ns: u64 = 0;
+            last_nl = 0;
+            last_m = 0;
+            var hasher = std.hash.Wyhash.init(0);
+
+            for (files.items) |p| {
+                if (cold) {
+                    jrip.mmap.dropFilePageCache(p);
+                }
+                const t0 = jrip.nowNs();
+                var mf = try jrip.MappedFile.open(p, .{ .cold_hint = cold });
+                defer mf.close();
+
+                const st = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
+                    .newline_offsets = nl_buf,
+                    .match_offsets = m_buf,
+                });
+                const t1 = jrip.nowNs();
+
+                // In cold mode, include mmap+fault+scan wall time; in hot mode, use pure scanBuffer elapsed_ns
+                iter_ns += if (cold) (if (t1 >= t0) t1 - t0 else 0) else st.elapsed_ns;
+                iter_gpu_ns += st.gpu_kernel_ns;
+                last_nl += st.newline_count;
+                last_m += st.match_count;
+
+                const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
+                hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+            }
+            last_hash = hasher.final();
+            times[it] = iter_ns;
+            gpu_times[it] = iter_gpu_ns;
+        }
+
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        std.mem.sort(u64, gpu_times, {}, std.sort.asc(u64));
+
+        if (eng == .scalar) {
+            ref_nl = last_nl;
+            ref_m = last_m;
+            ref_first_hash = last_hash;
+        }
+
+        try rows.append(gpa, .{
+            .engine = eng,
+            .bytes = total_bytes,
+            .newlines = last_nl,
+            .matches = last_m,
+            .p50_ns = percentile(times, 0.50),
+            .p99_ns = percentile(times, 0.99),
+            .min_ns = times[0],
+            .gpu_p50_ns = percentile(gpu_times, 0.50),
+            .verified = (last_nl == ref_nl and last_m == ref_m and last_hash == ref_first_hash),
+        });
+    }
+
+    const mode_label = if (cold) "COLD (F_NOCACHE/DONTNEED)" else "HOT (OS Page Cache / Unified Memory)";
+    if (markdown) {
+        try w.print("### jrip Benchmark — {s}\n", .{mode_label});
+        try w.print("- Corpus: `{d}` file(s), `{d:.2} MiB` (`{d}` bytes), pattern=`{s}`, iters=`{d}`\n", .{
+            files.items.len,
+            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+            total_bytes,
+            pattern,
+            iters,
+        });
+        try w.print("- Hardware: `{s}-{s}`, page=`{d}B`, Metal=`{s}`\n\n", .{
+            @tagName(builtin.cpu.arch),
+            @tagName(builtin.os.tag),
+            jrip.mmap.hostPageSize(),
+            jrip.metal.deviceName(),
+        });
+        try w.writeAll("| Engine | Throughput (GB/s, p50) | Peak (GB/s, min) | p50 (ms) | p99 (ms) | GPU Kernel p50 (ms) | Lines | Matches | Verify |\n");
+        try w.writeAll("|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
+        for (rows.items) |r| {
+            const p50_s = @as(f64, @floatFromInt(@max(r.p50_ns, 1))) / 1e9;
+            const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
+            const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
+            const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
+            const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {d:.3} | {d} | {d} | {s} |\n", .{
+                r.engine.name(),
+                gbps_p50,
+                gbps_min,
+                p50_s * 1000.0,
+                p99_ms,
+                gpu_ms,
+                r.newlines,
+                r.matches,
+                if (r.verified) "PASS" else "MISMATCH",
+            });
+        }
+    } else {
+        try w.print("Mode: {s} | Files: {d} | Size: {d:.2} MiB | Pattern: {s} | Iters: {d}\n", .{
+            mode_label,
+            files.items.len,
+            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+            pattern,
+            iters,
+        });
+        try w.writeAll("-----------------------------------------------------------------------------------------------------\n");
+        try w.writeAll("Engine   |  p50 GB/s | Peak GB/s |   p50 ms |   p99 ms | GPU-only ms |    Lines |  Matches | Verify\n");
+        try w.writeAll("-----------------------------------------------------------------------------------------------------\n");
+        for (rows.items) |r| {
+            const p50_s = @as(f64, @floatFromInt(@max(r.p50_ns, 1))) / 1e9;
+            const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
+            const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
+            const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
+            const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {d:>11.3} | {d:>8} | {d:>8} | {s}\n", .{
+                r.engine.name(),
+                gbps_p50,
+                gbps_min,
+                p50_s * 1000.0,
+                p99_ms,
+                gpu_ms,
+                r.newlines,
+                r.matches,
+                if (r.verified) "PASS" else "MISMATCH",
+            });
+        }
+    }
+}
+
+/// Generates a realistic skewed-line-length, high-escape-density Agent JSONL test file.
+fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u8) !void {
+    var out_path: []const u8 = "synthetic_agent.jsonl";
+    var size_mb: usize = 16;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
+        } else if (std.mem.eql(u8, a, "--size-mb") and i + 1 < args.len) {
+            i += 1;
+            size_mb = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+        }
+    }
+
+    const target_bytes: usize = size_mb * 1024 * 1024;
+    var file = try Io.Dir.cwd().createFile(io, out_path, .{});
+    defer file.close(io);
+
+    var file_buf: [256 * 1024]u8 = undefined;
+    var fw: Io.File.Writer = .init(file, io, &file_buf);
+    const out = &fw.interface;
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe_1234_5678);
+    const rnd = prng.random();
+
+    const escaped_code_chunk =
+        "const std = @import(\\\"std\\\");\\n" ++
+        "pub fn scan(buf: []const u8) usize {\\n" ++
+        "    // path: C:\\\\Users\\\\dev\\\\src\\\\main.zig\\n" ++
+        "    var n: usize = 0;\\n" ++
+        "    for (buf) |b| if (b == '\\\\n') { n += 1; }\\n" ++
+        "    return n;\\n" ++
+        "}\\n";
+
+    var written: usize = 0;
+    var line_idx: usize = 0;
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(gpa);
+
+    while (written < target_bytes) : (line_idx += 1) {
+        line_buf.clearRetainingCapacity();
+        const r = rnd.uintLessThan(u32, 100);
+        const ts_sec: u64 = 1767000000 + line_idx * 2;
+
+        if (r < 8) {
+            // Usage / token metric line (~8% selectivity)
+            const in_tok = 500 + rnd.uintLessThan(u32, 40000);
+            const cache_read = rnd.uintLessThan(u32, in_tok);
+            const out_tok = 50 + rnd.uintLessThan(u32, 2000);
+            try line_buf.print(gpa,
+                "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"assistant\",\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}},\"text\":\"Applying patch and running tests.\"}}\n",
+                .{ ts_sec, line_idx % 16, in_tok, cache_read, out_tok },
+            );
+        } else if (r < 12) {
+            // Giant escaped stdout/diff line (32KB - 256KB)
+            const reps = 128 + rnd.uintLessThan(usize, 512);
+            try line_buf.print(gpa,
+                "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"tool_result\",\"tool\":\"Read\",\"file_path\":\"src/core_{d}.zig\",\"content\":\"",
+                .{ ts_sec, line_idx % 16, line_idx % 12 },
+            );
+            for (0..reps) |_| {
+                try line_buf.appendSlice(gpa, escaped_code_chunk);
+            }
+            if (line_idx % 97 == 0) {
+                try line_buf.appendSlice(gpa, "export OPENAI_API_KEY=\\\"sk-proj-SYNTHETICTESTKEY0000000000000000\\\"\\n");
+            }
+            try line_buf.appendSlice(gpa, "\"}\n");
+        } else {
+            // Normal tool / thinking record (~300B - 2KB) with heavy escapes
+            const reps = 2 + rnd.uintLessThan(usize, 8);
+            const is_err = (r >= 95);
+            try line_buf.print(gpa,
+                "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"tool_use\",\"tool\":\"{s}\",\"is_error\":{s},\"input\":\"",
+                .{
+                    ts_sec,
+                    line_idx % 16,
+                    if (r % 3 == 0) "Read" else if (r % 3 == 1) "Edit" else "Bash",
+                    if (is_err) "true" else "false",
+                },
+            );
+            for (0..reps) |_| {
+                try line_buf.appendSlice(gpa, escaped_code_chunk);
+            }
+            try line_buf.appendSlice(gpa, "\"}\n");
+        }
+
+        try out.writeAll(line_buf.items);
+        written += line_buf.items.len;
+    }
+
+    try out.flush();
+    try w.print("generated {s}: {d} lines, {d:.2} MiB ({d} bytes)\n", .{
+        out_path,
+        line_idx,
+        @as(f64, @floatFromInt(written)) / (1024.0 * 1024.0),
+        written,
+    });
+}

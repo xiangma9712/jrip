@@ -1,0 +1,178 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("types.zig");
+const mmap_mod = @import("mmap.zig");
+const scalar = @import("scalar.zig");
+const simd = @import("simd.zig");
+const metal = @import("metal.zig");
+
+pub fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    const clk = if (builtin.os.tag == .macos) std.c.CLOCK.UPTIME_RAW else std.c.CLOCK.MONOTONIC;
+    if (std.c.clock_gettime(clk, &ts) != 0) return 0;
+    const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return sec * 1_000_000_000 + nsec;
+}
+
+/// Chooses the optimal concrete execution engine for `(len, opts)`.
+///
+/// Auto routing policy:
+/// - Phase 2 quote-aware mode currently routes to NEON/SIMD 2-pass engine.
+/// - Phase 1 with `len >= gpu_threshold_bytes` and Metal GPU available routes to `.metal`.
+/// - Otherwise routes to `.neon` on ARM64 (or `.simd` on x86_64).
+pub fn resolveEngine(len: usize, opts: types.ScanOptions) types.Engine {
+    if (opts.engine != .auto) return opts.engine;
+
+    const threshold = if (opts.gpu_threshold_bytes == 0)
+        types.default_gpu_threshold_bytes
+    else
+        opts.gpu_threshold_bytes;
+
+    if (opts.quote_mode == .any and len >= threshold and metal.isAvailable()) {
+        return .metal;
+    }
+    if (simd.hasHardwareNeon()) {
+        return .neon;
+    }
+    return .simd;
+}
+
+/// Core zero-allocation scan entry point writing offsets into caller-owned buffers.
+pub fn scanBuffer(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    mapped_len: usize,
+    opts: types.ScanOptions,
+    out: types.ScanOutput,
+) !types.ScanStats {
+    const chosen = resolveEngine(data.len, opts);
+    const t0 = nowNs();
+
+    var stats = switch (chosen) {
+        .scalar => scalar.scan(data, opts, out),
+        .simd => try simd.scanPortableSimd(allocator, data, opts, out),
+        .neon => try simd.scanNeon(allocator, data, opts, out),
+        .metal => blk: {
+            if (opts.quote_mode != .any) {
+                break :blk try simd.scanNeon(allocator, data, opts, out);
+            }
+            break :blk try metal.scan(data, mapped_len, opts, out);
+        },
+        .auto => unreachable,
+    };
+
+    const t1 = nowNs();
+    stats.elapsed_ns = if (t1 >= t0) t1 - t0 else 0;
+    return stats;
+}
+
+/// High-level scan helper that dynamically sizes output buffers and re-runs once
+/// only if output capacity was exceeded (rare in Filter-First low-selectivity workloads).
+pub fn scanBufferOwned(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    mapped_len: usize,
+    opts: types.ScanOptions,
+) !types.OwnedScanResult {
+    var nl_cap: usize = if (opts.collect_newlines) @max(data.len / 256, 1024) else 0;
+    var m_cap: usize = if (opts.collect_matches and opts.pattern.len > 0) @max(data.len / 4096, 1024) else 0;
+
+    var nl_buf: []u64 = if (nl_cap > 0) try allocator.alloc(u64, nl_cap) else &.{};
+    errdefer if (nl_buf.len > 0) allocator.free(nl_buf);
+    var m_buf: []u64 = if (m_cap > 0) try allocator.alloc(u64, m_cap) else &.{};
+    errdefer if (m_buf.len > 0) allocator.free(m_buf);
+
+    var stats = try scanBuffer(allocator, data, mapped_len, opts, .{
+        .newline_offsets = nl_buf,
+        .match_offsets = m_buf,
+    });
+
+    if (stats.truncated) {
+        if (opts.collect_newlines and stats.newline_count > nl_cap) {
+            if (nl_buf.len > 0) allocator.free(nl_buf);
+            nl_cap = @intCast(stats.newline_count);
+            nl_buf = try allocator.alloc(u64, nl_cap);
+        }
+        if (opts.collect_matches and stats.match_count > m_cap) {
+            if (m_buf.len > 0) allocator.free(m_buf);
+            m_cap = @intCast(stats.match_count);
+            m_buf = try allocator.alloc(u64, m_cap);
+        }
+        stats = try scanBuffer(allocator, data, mapped_len, opts, .{
+            .newline_offsets = nl_buf,
+            .match_offsets = m_buf,
+        });
+    }
+
+    // Shrink slices to exact written lengths
+    const final_nl: []u64 = if (opts.collect_newlines and stats.newlines_written > 0)
+        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
+    else blk: {
+        if (nl_buf.len > 0) allocator.free(nl_buf);
+        break :blk &.{};
+    };
+    const final_m: []u64 = if (opts.collect_matches and stats.matches_written > 0)
+        try allocator.realloc(m_buf, @intCast(stats.matches_written))
+    else blk: {
+        if (m_buf.len > 0) allocator.free(m_buf);
+        break :blk &.{};
+    };
+
+    return .{
+        .newline_offsets = final_nl,
+        .match_offsets = final_m,
+        .stats = stats,
+        .allocator = allocator,
+    };
+}
+
+/// Zero-copy mmap + scan convenience helper for a single file.
+pub fn scanFileOwned(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    map_opts: mmap_mod.MapOptions,
+    scan_opts: types.ScanOptions,
+) !types.OwnedScanResult {
+    var mapped = try mmap_mod.MappedFile.open(path, map_opts);
+    defer mapped.close();
+    return scanBufferOwned(allocator, mapped.data(), mapped.mapped_len, scan_opts);
+}
+
+test "dispatcher produces identical results across scalar, simd, and auto engines" {
+    const gpa = std.testing.allocator;
+    const sample =
+        "{\"session\":\"s1\",\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":800}}\n" ++
+        "{\"session\":\"s1\",\"tool\":\"Read\",\"content\":\"line1\\nline2 \\\"input_tokens\\\"\"}\n" ++
+        "{\"session\":\"s1\",\"usage\":{\"input_tokens\":450}}\n";
+
+    var r_scalar = try scanBufferOwned(gpa, sample, 0, .{
+        .engine = .scalar,
+        .pattern = "input_tokens",
+        .collect_newlines = true,
+        .collect_matches = true,
+    });
+    defer r_scalar.deinit();
+
+    var r_simd = try scanBufferOwned(gpa, sample, 0, .{
+        .engine = .simd,
+        .pattern = "input_tokens",
+        .collect_newlines = true,
+        .collect_matches = true,
+    });
+    defer r_simd.deinit();
+
+    var r_auto = try scanBufferOwned(gpa, sample, 0, .{
+        .engine = .auto,
+        .pattern = "input_tokens",
+        .collect_newlines = true,
+        .collect_matches = true,
+    });
+    defer r_auto.deinit();
+
+    try std.testing.expectEqual(r_scalar.stats.newline_count, r_simd.stats.newline_count);
+    try std.testing.expectEqual(r_scalar.stats.match_count, r_simd.stats.match_count);
+    try std.testing.expectEqualSlices(u64, r_scalar.newline_offsets, r_simd.newline_offsets);
+    try std.testing.expectEqualSlices(u64, r_scalar.match_offsets, r_simd.match_offsets);
+    try std.testing.expectEqualSlices(u64, r_scalar.match_offsets, r_auto.match_offsets);
+}

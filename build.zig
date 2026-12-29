@@ -63,7 +63,17 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    const macos_sdk_root: ?[]const u8 = if (enable_metal and builtin.os.tag == .macos and !target.query.isNative())
+        std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \r\n\t")
+    else
+        null;
+
     if (enable_metal) {
+        if (macos_sdk_root) |sdk_root| {
+            jrip_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "System/Library/Frameworks" }) });
+            jrip_mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "usr/include" }) });
+            jrip_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "usr/lib" }) });
+        }
         jrip_mod.addCSourceFile(.{
             .file = b.path("src/metal/metal_bridge.m"),
             .flags = objc_flags,
@@ -135,6 +145,11 @@ pub fn build(b: *std.Build) void {
     c_test_mod.addIncludePath(b.path("include"));
     c_test_mod.linkLibrary(lib);
     if (enable_metal) {
+        if (macos_sdk_root) |sdk_root| {
+            c_test_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "System/Library/Frameworks" }) });
+            c_test_mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "usr/include" }) });
+            c_test_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_root, "usr/lib" }) });
+        }
         c_test_mod.linkFramework("Foundation", .{});
         c_test_mod.linkFramework("Metal", .{});
     }

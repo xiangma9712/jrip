@@ -73,7 +73,7 @@ fi
 
 if command -v jq >/dev/null 2>&1; then
   BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
-  if [[ "$BYTES" -le 67108864 ]]; then
+  if [[ "$BYTES" -le 100000000 ]]; then
     T0=$(now_sec)
     MATCHES=$(jq -c 'select(.usage.input_tokens != null)' "$TARGET_FILE" | wc -l | tr -d ' ')
     T1=$(now_sec)

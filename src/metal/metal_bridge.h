@@ -54,6 +54,12 @@ int jrip_metal_scan_phase1(
     jrip_metal_result_t *out_res
 );
 
+/**
+ * Evict any cached zero-copy MTLBuffer wrapping `data` before `munmap` to avoid
+ * stale GPU mappings or ABA virtual-address reuse bugs.
+ */
+void jrip_metal_evict_buffer(const void *data, size_t mapped_len);
+
 #ifdef __cplusplus
 }
 #endif

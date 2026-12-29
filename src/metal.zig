@@ -18,6 +18,7 @@ const Bridge = if (build_options.enable_metal) struct {
     extern fn jrip_metal_init(msl_source: [*]const u8, msl_len: usize) c_int;
     extern fn jrip_metal_is_available() c_int;
     extern fn jrip_metal_device_name() [*:0]const u8;
+    extern fn jrip_metal_evict_buffer(data: ?*const anyopaque, mapped_len: usize) void;
     extern fn jrip_metal_scan_phase1(
         data: [*]const u8,
         valid_len: usize,
@@ -49,6 +50,12 @@ pub fn deviceName() []const u8 {
     if (comptime !build_options.enable_metal) return "unavailable (not macOS ARM64)";
     _ = init();
     return std.mem.span(Bridge.jrip_metal_device_name());
+}
+
+/// Evicts any cached zero-copy `MTLBuffer` referencing `[ptr, ptr + mapped_len)` before `munmap`.
+pub fn evictBuffer(ptr: [*]const u8, mapped_len: usize) void {
+    if (comptime !build_options.enable_metal) return;
+    Bridge.jrip_metal_evict_buffer(@ptrCast(ptr), mapped_len);
 }
 
 /// Scans `data` on the Apple Silicon Metal GPU using zero-copy `newBufferWithBytesNoCopy`
@@ -116,5 +123,6 @@ pub fn scan(
         .gpu_kernel_ns = res.gpu_kernel_ns,
         .engine_used = .metal,
         .truncated = res.truncated != 0,
+        .used_zero_copy = res.used_zero_copy != 0,
     };
 }

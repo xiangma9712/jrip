@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
+const metal = @import("metal.zig");
 
 const c = std.c;
 
@@ -83,10 +84,18 @@ pub const MappedFile = struct {
         // (macOS/POSIX zero-fill the tail of the final page, never SIGBUSing).
         const map_len = types.alignUp(file_size, ps);
 
+        // On macOS, request PROT_READ | PROT_WRITE on a MAP_PRIVATE mapping of an
+        // O_RDONLY fd so copy-on-write pages never modify the file while satisfying
+        // Metal's VM writability check for `newBufferWithBytesNoCopy`.
+        const prot: std.posix.PROT = if (builtin.os.tag == .macos)
+            .{ .READ = true, .WRITE = true }
+        else
+            .{ .READ = true };
+
         const mapped = try std.posix.mmap(
             null,
             map_len,
-            .{ .READ = true },
+            prot,
             .{ .TYPE = .PRIVATE },
             fd,
             0,
@@ -139,6 +148,7 @@ pub const MappedFile = struct {
 
     pub fn close(self: *MappedFile) void {
         if (self.raw) |r| {
+            metal.evictBuffer(r.ptr, self.mapped_len);
             std.posix.munmap(r);
             self.raw = null;
         }

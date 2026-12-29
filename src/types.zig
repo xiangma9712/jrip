@@ -13,12 +13,14 @@ pub const Engine = enum(u32) {
     simd = 2,
     neon = 3,
     metal = 4,
+    neon_mt = 5,
 
     pub fn parse(s: []const u8) ?Engine {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "scalar")) return .scalar;
         if (std.mem.eql(u8, s, "simd")) return .simd;
         if (std.mem.eql(u8, s, "neon")) return .neon;
+        if (std.mem.eql(u8, s, "neon-mt") or std.mem.eql(u8, s, "neon_mt")) return .neon_mt;
         if (std.mem.eql(u8, s, "metal") or std.mem.eql(u8, s, "gpu")) return .metal;
         return null;
     }
@@ -29,6 +31,7 @@ pub const Engine = enum(u32) {
             .scalar => "scalar",
             .simd => "simd",
             .neon => "neon",
+            .neon_mt => "neon-mt",
             .metal => "metal",
         };
     }
@@ -76,6 +79,7 @@ pub const ScanStats = struct {
     gpu_kernel_ns: u64 = 0,
     engine_used: Engine = .scalar,
     truncated: bool = false,
+    used_zero_copy: bool = false,
 
     pub fn throughputGBps(self: ScanStats) f64 {
         if (self.elapsed_ns == 0) return 0.0;

@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const mmap_mod = @import("mmap.zig");
+const metal = @import("metal.zig");
 
 /// Descriptor for a single file packed into a `BatchArena`.
 pub const PackedEntry = struct {
@@ -44,6 +45,7 @@ pub const BatchArena = struct {
 
     pub fn deinit(self: *BatchArena) void {
         self.entries.deinit(self.allocator);
+        metal.evictBuffer(self.buf.ptr, self.buf.len);
         std.posix.munmap(self.buf);
         self.used = 0;
     }

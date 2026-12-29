@@ -12,7 +12,23 @@ const NeonResult = extern struct {
     truncated: u32,
 };
 
+extern fn jrip_neon_pcore_count() u32;
+
 extern fn jrip_neon_scan_phase1(
+    data: [*]const u8,
+    len: usize,
+    pattern: [*]const u8,
+    pattern_len: usize,
+    collect_newlines: u32,
+    out_newline_offsets: ?[*]u64,
+    newline_cap: usize,
+    collect_matches: u32,
+    out_match_offsets: ?[*]u64,
+    match_cap: usize,
+    out_res: *NeonResult,
+) void;
+
+extern fn jrip_neon_scan_phase1_mt(
     data: [*]const u8,
     len: usize,
     pattern: [*]const u8,
@@ -28,6 +44,13 @@ extern fn jrip_neon_scan_phase1(
 
 pub fn hasHardwareNeon() bool {
     return build_options.enable_neon and builtin.cpu.arch == .aarch64;
+}
+
+pub fn pcoreCount() u32 {
+    if (comptime build_options.enable_neon) {
+        return jrip_neon_pcore_count();
+    }
+    return 1;
 }
 
 /// Dispatches to hand-tuned ARM64 NEON C kernel when available, falling back to Zig portable SIMD.
@@ -71,6 +94,54 @@ pub fn scanNeon(
             .match_count = res.match_count,
             .matches_written = res.matches_written,
             .engine_used = .neon,
+            .truncated = res.truncated != 0,
+        };
+    }
+
+    return scanPortableSimd(allocator, data, opts, out);
+}
+
+/// Multi-core P-core ARM64 NEON scanner (VLDB '26 style chunk-parallel Phase 1).
+pub fn scanNeonMt(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    opts: types.ScanOptions,
+    out: types.ScanOutput,
+) !types.ScanStats {
+    if (opts.quote_mode != .any) {
+        var st = try quote_state.scanTwoPass(allocator, data, opts, out);
+        st.engine_used = if (hasHardwareNeon()) .neon_mt else .simd;
+        return st;
+    }
+
+    if (comptime build_options.enable_neon and builtin.cpu.arch == .aarch64) {
+        var res: NeonResult = undefined;
+        const dummy: [1]u8 = .{0};
+        const data_ptr: [*]const u8 = if (data.len > 0) data.ptr else &dummy;
+        const pat_ptr: [*]const u8 = if (opts.pattern.len > 0) opts.pattern.ptr else &dummy;
+        const nl_ptr: ?[*]u64 = if (out.newline_offsets.len > 0) out.newline_offsets.ptr else null;
+        const m_ptr: ?[*]u64 = if (out.match_offsets.len > 0) out.match_offsets.ptr else null;
+
+        jrip_neon_scan_phase1_mt(
+            data_ptr,
+            data.len,
+            pat_ptr,
+            opts.pattern.len,
+            if (opts.collect_newlines) 1 else 0,
+            nl_ptr,
+            out.newline_offsets.len,
+            if (opts.collect_matches) 1 else 0,
+            m_ptr,
+            out.match_offsets.len,
+            &res,
+        );
+        return .{
+            .bytes_scanned = data.len,
+            .newline_count = res.newline_count,
+            .newlines_written = res.newlines_written,
+            .match_count = res.match_count,
+            .matches_written = res.matches_written,
+            .engine_used = .neon_mt,
             .truncated = res.truncated != 0,
         };
     }
@@ -251,4 +322,39 @@ test "portable SIMD matches scalar oracle on cross-32B-boundary patterns" {
         try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(got.newlines_written)]);
         try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(got.matches_written)]);
     }
+}
+
+test "multi-core neon-mt matches scalar oracle across chunk boundaries on >1 MiB payload" {
+    const scalar = @import("scalar.zig");
+    const gpa = std.testing.allocator;
+
+    const unit = "{\"ts\":1767000000,\"usage\":{\"input_tokens\":1234,\"cache_read_tokens\":567},\"msg\":\"escaped \\\"input_tokens\\\"\"}\n";
+    const reps: usize = 12000; // ~1.3 MiB
+    const buf = try gpa.alloc(u8, unit.len * reps);
+    defer gpa.free(buf);
+    for (0..reps) |idx| {
+        @memcpy(buf[idx * unit.len .. (idx + 1) * unit.len], unit);
+    }
+
+    const nl_ref = try gpa.alloc(u64, reps + 16);
+    defer gpa.free(nl_ref);
+    const m_ref = try gpa.alloc(u64, reps * 2 + 16);
+    defer gpa.free(m_ref);
+    const nl_got = try gpa.alloc(u64, reps + 16);
+    defer gpa.free(nl_got);
+    const m_got = try gpa.alloc(u64, reps * 2 + 16);
+    defer gpa.free(m_got);
+
+    const opts = types.ScanOptions{
+        .pattern = "\"input_tokens\"",
+        .collect_newlines = true,
+        .collect_matches = true,
+    };
+    const ref = scalar.scan(buf, opts, .{ .newline_offsets = nl_ref, .match_offsets = m_ref });
+    const got = try scanNeonMt(gpa, buf, opts, .{ .newline_offsets = nl_got, .match_offsets = m_got });
+
+    try std.testing.expectEqual(ref.newline_count, got.newline_count);
+    try std.testing.expectEqual(ref.match_count, got.match_count);
+    try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(got.newlines_written)]);
+    try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(got.matches_written)]);
 }

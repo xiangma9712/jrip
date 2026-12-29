@@ -55,7 +55,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  jrip gen   --out <path> --size-mb <N>
         \\
         \\COMMON OPTIONS:
-        \\  --engine <auto|scalar|simd|neon|metal>  Execution backend (default: auto)
+        \\  --engine <auto|scalar|simd|neon|neon-mt|metal> Execution backend (default: auto)
         \\  --quote  <any|outside|inside>           Phase 1 (any) or Phase 2 quote filter
         \\  --gpu-threshold <bytes>                 Auto CPU/GPU crossover threshold (default: 4194304)
         \\  --cold                                  Request cold-cache reads (F_NOCACHE / DONTNEED)
@@ -82,6 +82,7 @@ fn cmdInfo(w: *Io.Writer) !void {
         \\  arch:            {s}
         \\  os:              {s}
         \\  vm_page_size:    {d} bytes
+        \\  p_cores:         {d}
         \\  arm64_neon:      {s}
         \\  metal_gpu:       {s} ({s})
         \\  default_gpu_thr: {d} bytes ({d} MiB)
@@ -90,6 +91,7 @@ fn cmdInfo(w: *Io.Writer) !void {
         @tagName(builtin.cpu.arch),
         @tagName(builtin.os.tag),
         jrip.mmap.hostPageSize(),
+        jrip.simd.pcoreCount(),
         if (jrip.simd.hasHardwareNeon()) "enabled" else "unavailable (using portable SIMD)",
         if (metal_ok) "available" else "unavailable",
         jrip.metal.deviceName(),
@@ -321,6 +323,7 @@ const EngineBenchRow = struct {
     min_ns: u64,
     gpu_p50_ns: u64,
     verified: bool,
+    used_zero_copy: bool = false,
 };
 
 fn percentile(sorted_ns: []const u64, p: f64) u64 {
@@ -376,9 +379,18 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     try engines.append(gpa, .simd);
     if (jrip.simd.hasHardwareNeon()) {
         try engines.append(gpa, .neon);
+        try engines.append(gpa, .neon_mt);
     }
     if (jrip.metal.isAvailable()) {
         try engines.append(gpa, .metal);
+    }
+
+    // In HOT mode, keep mappings resident across warmup and iterations so Metal's
+    // persistent zero-copy MTLBuffer cache stays hot (modeling resident/multi-query scans).
+    var hot_files: std.ArrayList(jrip.MappedFile) = .empty;
+    defer {
+        for (hot_files.items) |*mf| mf.close();
+        hot_files.deinit(gpa);
     }
 
     // Measure total bytes across input files
@@ -386,7 +398,12 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     for (files.items) |p| {
         var mf = try jrip.MappedFile.open(p, .{ .cold_hint = cold });
         total_bytes += mf.len;
-        mf.close();
+        if (!cold) {
+            _ = mf.warmPages();
+            try hot_files.append(gpa, mf);
+        } else {
+            mf.close();
+        }
     }
 
     // Allocate reusable output buffers once so benchmark measures pure scan throughput
@@ -418,13 +435,10 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             .sort_gpu_offsets = true,
         };
 
-        // Warmup (for hot mode only; also warms Metal command queue / shaders)
+        // Warmup (for hot mode only; also warms Metal command queue / shaders / buffer cache)
         if (!cold) {
             for (0..warmup) |_| {
-                for (files.items) |p| {
-                    var mf = try jrip.MappedFile.open(p, .{ .cold_hint = false });
-                    defer mf.close();
-                    _ = mf.warmPages();
+                for (hot_files.items) |mf| {
                     _ = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
                         .newline_offsets = nl_buf,
                         .match_offsets = m_buf,
@@ -436,36 +450,54 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         var last_nl: u64 = 0;
         var last_m: u64 = 0;
         var last_hash: u64 = 0;
+        var last_zc: bool = false;
 
         for (0..iters) |it| {
             var iter_ns: u64 = 0;
             var iter_gpu_ns: u64 = 0;
             last_nl = 0;
             last_m = 0;
+            last_zc = (files.items.len > 0);
             var hasher = std.hash.Wyhash.init(0);
 
-            for (files.items) |p| {
-                if (cold) {
-                    jrip.mmap.dropFilePageCache(p);
+            if (!cold) {
+                for (hot_files.items) |mf| {
+                    const st = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
+                        .newline_offsets = nl_buf,
+                        .match_offsets = m_buf,
+                    });
+                    iter_ns += st.elapsed_ns;
+                    iter_gpu_ns += st.gpu_kernel_ns;
+                    last_nl += st.newline_count;
+                    last_m += st.match_count;
+                    last_zc = last_zc and st.used_zero_copy;
+
+                    const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
+                    hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
                 }
-                const t0 = jrip.nowNs();
-                var mf = try jrip.MappedFile.open(p, .{ .cold_hint = cold });
-                defer mf.close();
+            } else {
+                for (files.items) |p| {
+                    jrip.mmap.dropFilePageCache(p);
+                    const t0 = jrip.nowNs();
+                    var mf = try jrip.MappedFile.open(p, .{ .cold_hint = true });
+                    defer mf.close();
 
-                const st = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
-                    .newline_offsets = nl_buf,
-                    .match_offsets = m_buf,
-                });
-                const t1 = jrip.nowNs();
+                    const st = try jrip.scanBuffer(gpa, mf.data(), mf.mapped_len, opts, .{
+                        .newline_offsets = nl_buf,
+                        .match_offsets = m_buf,
+                    });
+                    const t1 = jrip.nowNs();
 
-                // In cold mode, include mmap+fault+scan wall time; in hot mode, use pure scanBuffer elapsed_ns
-                iter_ns += if (cold) (if (t1 >= t0) t1 - t0 else 0) else st.elapsed_ns;
-                iter_gpu_ns += st.gpu_kernel_ns;
-                last_nl += st.newline_count;
-                last_m += st.match_count;
+                    // In cold mode, include mmap+fault+scan wall time
+                    iter_ns += if (t1 >= t0) t1 - t0 else 0;
+                    iter_gpu_ns += st.gpu_kernel_ns;
+                    last_nl += st.newline_count;
+                    last_m += st.match_count;
+                    last_zc = last_zc and st.used_zero_copy;
 
-                const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
-                hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                    const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
+                    hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                }
             }
             last_hash = hasher.final();
             times[it] = iter_ns;
@@ -491,6 +523,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             .min_ns = times[0],
             .gpu_p50_ns = percentile(gpu_times, 0.50),
             .verified = (last_nl == ref_nl and last_m == ref_m and last_hash == ref_first_hash),
+            .used_zero_copy = (eng == .metal and last_zc),
         });
     }
 
@@ -519,6 +552,12 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            const verify_label = if (!r.verified)
+                "MISMATCH"
+            else if (r.engine == .metal)
+                (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
+            else
+                "PASS";
             try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {d:.3} | {d} | {d} | {s} |\n", .{
                 r.engine.name(),
                 gbps_p50,
@@ -528,7 +567,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
                 gpu_ms,
                 r.newlines,
                 r.matches,
-                if (r.verified) "PASS" else "MISMATCH",
+                verify_label,
             });
         }
     } else {
@@ -549,6 +588,12 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
+            const verify_label = if (!r.verified)
+                "MISMATCH"
+            else if (r.engine == .metal)
+                (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
+            else
+                "PASS";
             try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {d:>11.3} | {d:>8} | {d:>8} | {s}\n", .{
                 r.engine.name(),
                 gbps_p50,
@@ -558,7 +603,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
                 gpu_ms,
                 r.newlines,
                 r.matches,
-                if (r.verified) "PASS" else "MISMATCH",
+                verify_label,
             });
         }
     }

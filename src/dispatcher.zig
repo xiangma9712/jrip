@@ -33,6 +33,9 @@ pub fn resolveEngine(len: usize, opts: types.ScanOptions) types.Engine {
         return .metal;
     }
     if (simd.hasHardwareNeon()) {
+        if (opts.quote_mode == .any and len >= 512 * 1024) {
+            return .neon_mt;
+        }
         return .neon;
     }
     return .simd;
@@ -53,6 +56,7 @@ pub fn scanBuffer(
         .scalar => scalar.scan(data, opts, out),
         .simd => try simd.scanPortableSimd(allocator, data, opts, out),
         .neon => try simd.scanNeon(allocator, data, opts, out),
+        .neon_mt => try simd.scanNeonMt(allocator, data, opts, out),
         .metal => blk: {
             if (opts.quote_mode != .any) {
                 break :blk try simd.scanNeon(allocator, data, opts, out);

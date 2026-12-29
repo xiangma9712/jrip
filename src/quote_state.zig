@@ -20,7 +20,6 @@ const types = @import("types.zig");
 /// - **Pass 2 (Parallel chunk scan with exact boundary state):**
 ///   Every chunk independently scans its bytes starting from `entry_state[c]`, producing
 ///   exact `inside_string` / `outside_string` masks and filtered pattern matches.
-
 pub const State = packed struct(u2) {
     in_quote: u1 = 0,
     odd_bs: u1 = 0,

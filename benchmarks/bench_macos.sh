@@ -11,6 +11,21 @@ PATTERN="${PATTERN:-\"input_tokens\"}"
 ITERS="${ITERS:-10}"
 DO_PURGE="${DO_PURGE:-0}" # Set DO_PURGE=1 with sudo credentials for true macOS NVMe cold purge
 
+now_sec() {
+  perl -MTime::HiRes=time -e 'printf "%.9f\n", time()'
+}
+
+print_ext_row() {
+  local label="$1" bytes="$2" t0="$3" t1="$4" matches="$5"
+  awk -v label="$label" -v b="$bytes" -v t0="$t0" -v t1="$t1" -v m="$matches" 'BEGIN {
+    dt = t1 - t0;
+    if (dt <= 0) dt = 1e-9;
+    ms = dt * 1000.0;
+    gbps = (b / 1e9) / dt;
+    printf "| `%s` | %.2f | %.2f | %.3f | - | - | - | %s | - |\n", label, gbps, gbps, ms, m;
+  }'
+}
+
 if [[ ! -x "$JRIP" ]]; then
   echo "Building jrip (ReleaseFast)..."
   (cd "$ROOT_DIR" && zig build -Doptimize=ReleaseFast)
@@ -49,33 +64,20 @@ fi
 
 if command -v rg >/dev/null 2>&1; then
   BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
-  # Warmup
   rg -F -c -- "$PATTERN" "$TARGET_FILE" >/dev/null || true
-  T0=$(python3 -c 'import time; print(time.perf_counter_ns())')
+  T0=$(now_sec)
   MATCHES=$(rg -F -c -- "$PATTERN" "$TARGET_FILE" || echo 0)
-  T1=$(python3 -c 'import time; print(time.perf_counter_ns())')
-  python3 - "$BYTES" "$T0" "$T1" "$MATCHES" <<'PY'
-import sys
-b, t0, t1, m = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-ms = (t1 - t0) / 1e6
-gbps = (b / 1e9) / ((t1 - t0) / 1e9)
-print(f"| `ripgrep (rg -F -c)` | {gbps:.2f} | {gbps:.2f} | {ms:.3f} | - | - | - | {m} | - |")
-PY
+  T1=$(now_sec)
+  print_ext_row "ripgrep (rg -F -c)" "$BYTES" "$T0" "$T1" "$MATCHES"
 fi
 
 if command -v jq >/dev/null 2>&1; then
   BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
   if [[ "$BYTES" -le 67108864 ]]; then
-    T0=$(python3 -c 'import time; print(time.perf_counter_ns())')
+    T0=$(now_sec)
     MATCHES=$(jq -c 'select(.usage.input_tokens != null)' "$TARGET_FILE" | wc -l | tr -d ' ')
-    T1=$(python3 -c 'import time; print(time.perf_counter_ns())')
-    python3 - "$BYTES" "$T0" "$T1" "$MATCHES" <<'PY'
-import sys
-b, t0, t1, m = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-ms = (t1 - t0) / 1e6
-gbps = (b / 1e9) / ((t1 - t0) / 1e9)
-print(f"| `jq (full parse)` | {gbps:.2f} | {gbps:.2f} | {ms:.3f} | - | - | - | {m} | - |")
-PY
+    T1=$(now_sec)
+    print_ext_row "jq (full parse)" "$BYTES" "$T0" "$T1" "$MATCHES"
   fi
 fi
 

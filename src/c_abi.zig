@@ -52,7 +52,7 @@ fn fillCStats(stats: jrip.ScanStats, out_stats: ?*CScanStats) void {
         .newlines_written = stats.newlines_written,
         .matches_written = stats.matches_written,
         .elapsed_ns = stats.elapsed_ns,
-        .engine_used = @intFromEnum(stats.engine_used),
+        .engine_used = @backingInt(stats.engine_used),
         .truncated = if (stats.truncated) 1 else 0,
     };
 }

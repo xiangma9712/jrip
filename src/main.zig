@@ -616,14 +616,16 @@ fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u
             const in_tok = 500 + rnd.uintLessThan(u32, 40000);
             const cache_read = rnd.uintLessThan(u32, in_tok);
             const out_tok = 50 + rnd.uintLessThan(u32, 2000);
-            try line_buf.print(gpa,
+            try line_buf.print(
+                gpa,
                 "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"assistant\",\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}},\"text\":\"Applying patch and running tests.\"}}\n",
                 .{ ts_sec, line_idx % 16, in_tok, cache_read, out_tok },
             );
         } else if (r < 12) {
             // Giant escaped stdout/diff line (32KB - 256KB)
             const reps = 128 + rnd.uintLessThan(usize, 512);
-            try line_buf.print(gpa,
+            try line_buf.print(
+                gpa,
                 "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"tool_result\",\"tool\":\"Read\",\"file_path\":\"src/core_{d}.zig\",\"content\":\"",
                 .{ ts_sec, line_idx % 16, line_idx % 12 },
             );
@@ -638,7 +640,8 @@ fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u
             // Normal tool / thinking record (~300B - 2KB) with heavy escapes
             const reps = 2 + rnd.uintLessThan(usize, 8);
             const is_err = (r >= 95);
-            try line_buf.print(gpa,
+            try line_buf.print(
+                gpa,
                 "{{\"ts\":{d},\"session\":\"sess-{d}\",\"type\":\"tool_use\",\"tool\":\"{s}\",\"is_error\":{s},\"input\":\"",
                 .{
                     ts_sec,

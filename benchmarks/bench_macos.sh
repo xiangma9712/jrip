@@ -1,28 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Apple Silicon Cold/Hot & Crossover Benchmark Runner for jrip
-# Compares: Scalar, Zig SIMD, ARM64 NEON, Metal GPU, plus optional Go / rg / jq baselines.
+# Apple Silicon Fair Benchmark Runner for jrip
+# Reproduces:
+#   1A. Resident UMA Library Microbenchmarks (Phase 1, go-baseline)
+#   1B. End-to-End CLI Wall-Clock p50 (jrip count vs rg vs jq)
+#   2.  Cold-Mapping (warm UBC soft-faults) vs True NVMe Cold (DO_PURGE=1)
+#   3.  Phase 2 Quote-Aware (--quote outside / inside)
+#   4.  9-Rule Multi-Pattern (--patterns)
+#   5.  JSONL Stage 1 Structural Index (--index)
+#   6.  CPU (NEON-MT) vs GPU (Metal) Crossover Sweep (1 MiB..256 MiB)
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 JRIP="${ROOT_DIR}/zig-out/bin/jrip"
 WORK_DIR="${WORK_DIR:-/tmp/jrip-bench}"
 PATTERN="${PATTERN:-\"input_tokens\"}"
 ITERS="${ITERS:-10}"
-DO_PURGE="${DO_PURGE:-0}" # Set DO_PURGE=1 with sudo credentials for true macOS NVMe cold purge
+CLI_ITERS="${CLI_ITERS:-7}"
+CLI_WARMUP="${CLI_WARMUP:-2}"
+DO_PURGE="${DO_PURGE:-0}" # Set DO_PURGE=1 with passwordless sudo for true NVMe cold reads
+SWEEP="${SWEEP:-1}"
+
+CUSTOM_TARGET=""
+if [[ $# -ge 1 ]]; then
+  CUSTOM_TARGET="$1"
+  if [[ ! -f "$CUSTOM_TARGET" || ! -s "$CUSTOM_TARGET" ]]; then
+    echo "error: target file does not exist or is empty: $CUSTOM_TARGET" >&2
+    exit 1
+  fi
+  SWEEP="${SWEEP_CUSTOM:-0}"
+fi
 
 now_sec() {
   perl -MTime::HiRes=time -e 'printf "%.9f\n", time()'
 }
 
-print_ext_row() {
-  local label="$1" bytes="$2" t0="$3" t1="$4" matches="$5"
-  awk -v label="$label" -v b="$bytes" -v t0="$t0" -v t1="$t1" -v m="$matches" 'BEGIN {
-    dt = t1 - t0;
-    if (dt <= 0) dt = 1e-9;
+median_val() {
+  sort -n | awk '{a[NR]=$1} END {if (NR==0) print 0; else print a[int((NR+1)/2)]}'
+}
+
+bench_cli_p50() {
+  local label="$1" bytes="$2"
+  shift 2
+  local matches="0"
+  for ((w=0; w<CLI_WARMUP; w++)); do
+    "$@" >/dev/null 2>&1 || true
+  done
+  local times=""
+  for ((i=0; i<CLI_ITERS; i++)); do
+    local t0 t1 dt
+    t0=$(now_sec)
+    matches=$("$@" 2>/dev/null | tail -n 1 | tr -d ' ' || echo "0")
+    t1=$(now_sec)
+    dt=$(awk -v a="$t0" -v b="$t1" 'BEGIN { d = b - a; if (d <= 0) d = 1e-9; printf "%.9f", d }')
+    times="${times}${dt}"$'\n'
+  done
+  local med
+  med=$(printf "%s" "$times" | sed '/^$/d' | median_val)
+  awk -v label="$label" -v b="$bytes" -v dt="$med" -v m="$matches" 'BEGIN {
     ms = dt * 1000.0;
     gbps = (b / 1e9) / dt;
-    printf "| `%s` | %.2f | %.2f | %.3f | - | - | - | %s | - |\n", label, gbps, gbps, ms, m;
+    printf "| `%s` | %.2f | %.3f | %s |\n", label, gbps, ms, m;
   }'
 }
 
@@ -33,68 +71,104 @@ fi
 
 mkdir -p "$WORK_DIR"
 
+# Generate synthetic corpora only when needed
+SIZES=(1 4 16 64 256)
+if [[ -z "$CUSTOM_TARGET" || "$SWEEP" == "1" ]]; then
+  for sz in "${SIZES[@]}"; do
+    f="${WORK_DIR}/synth_${sz}mb.jsonl"
+    if [[ ! -f "$f" ]]; then
+      "$JRIP" gen --out "$f" --size-mb "$sz" >/dev/null
+    fi
+  done
+fi
+
+TARGET_FILE="${CUSTOM_TARGET:-${WORK_DIR}/synth_64mb.jsonl}"
+BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
+
 echo "# jrip Apple Silicon Benchmark Report"
 echo
 echo '```'
 "$JRIP" info
 sysctl -n machdep.cpu.brand_string hw.memsize 2>/dev/null || uname -a
+if command -v rg >/dev/null 2>&1; then rg --version | head -n 1; fi
+if command -v jq >/dev/null 2>&1; then jq --version; fi
+if command -v go >/dev/null 2>&1; then go version; fi
+echo "DO_PURGE=${DO_PURGE}"
 echo '```'
 echo
 
-# 1. Generate synthetic corpus files for crossover sweep (1MB, 4MB, 16MB, 64MB, 256MB)
-SIZES=(1 4 16 64 256)
-for sz in "${SIZES[@]}"; do
-  f="${WORK_DIR}/synth_${sz}mb.jsonl"
-  if [[ ! -f "$f" ]]; then
-    "$JRIP" gen --out "$f" --size-mb "$sz" >/dev/null
-  fi
-done
-
-TARGET_FILE="${1:-${WORK_DIR}/synth_64mb.jsonl}"
-echo "## 1. Primary Benchmark (Target: \`$TARGET_FILE\`)"
+echo "## 1A. In-Process Resident UMA Microbenchmark (Target: \`$TARGET_FILE\`)"
 echo
-
-# Hot benchmark (Unified Memory / OS Page Cache)
 "$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters "$ITERS" --markdown
 
-# Optional external baselines (Hot)
+# Pre-compile Go baseline outside the timed path
 if command -v go >/dev/null 2>&1; then
-  (cd "$ROOT_DIR/benchmarks/go_baseline" && go run main.go --pattern "$PATTERN" --iters "$ITERS" "$TARGET_FILE")
+  GO_BIN="${WORK_DIR}/go_baseline"
+  (cd "$ROOT_DIR/benchmarks/go_baseline" && go build -o "$GO_BIN" main.go)
+  "$GO_BIN" --pattern "$PATTERN" --iters "$ITERS" "$TARGET_FILE"
 fi
-
-if command -v rg >/dev/null 2>&1; then
-  BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
-  rg -F -c -- "$PATTERN" "$TARGET_FILE" >/dev/null || true
-  T0=$(now_sec)
-  MATCHES=$(rg -F -c -- "$PATTERN" "$TARGET_FILE" || echo 0)
-  T1=$(now_sec)
-  print_ext_row "ripgrep (rg -F -c)" "$BYTES" "$T0" "$T1" "$MATCHES"
-fi
-
-if command -v jq >/dev/null 2>&1; then
-  BYTES=$(stat -f%z "$TARGET_FILE" 2>/dev/null || stat -c%s "$TARGET_FILE")
-  if [[ "$BYTES" -le 100000000 ]]; then
-    T0=$(now_sec)
-    MATCHES=$(jq -c 'select(.usage.input_tokens != null)' "$TARGET_FILE" | wc -l | tr -d ' ')
-    T1=$(now_sec)
-    print_ext_row "jq (full parse)" "$BYTES" "$T0" "$T1" "$MATCHES"
-  fi
-fi
-
 echo
-# Cold benchmark (NVMe SSD effective bandwidth)
+
+echo "## 1B. End-to-End CLI Wall-Clock (process spawn + open + scan + exit, p50 of ${CLI_ITERS} runs)"
+echo
+echo "| Command | p50 GB/s | p50 ms | Last Output |"
+echo "|---|---:|---:|---|"
+bench_cli_p50 "jrip count --engine neon-mt" "$BYTES" "$JRIP" count --engine neon-mt --pattern "$PATTERN" "$TARGET_FILE"
+bench_cli_p50 "jrip count --engine neon" "$BYTES" "$JRIP" count --engine neon --pattern "$PATTERN" "$TARGET_FILE"
+if command -v rg >/dev/null 2>&1; then
+  bench_cli_p50 "rg -F -c (line count)" "$BYTES" rg -F -c -- "$PATTERN" "$TARGET_FILE"
+  bench_cli_p50 "rg -j1 -F -c (1T line count)" "$BYTES" rg -j1 -F -c -- "$PATTERN" "$TARGET_FILE"
+fi
+if command -v jq >/dev/null 2>&1 && [[ "$BYTES" -le 100000000 && "$PATTERN" == *input_tokens* ]]; then
+  bench_cli_p50 "jq full parse (select+wc)" "$BYTES" bash -c "jq -c 'select(.usage.input_tokens != null)' '$TARGET_FILE' | wc -l"
+fi
+echo
+
+echo "## 2. Cold-Mapping (warm UBC soft-faults) vs True NVMe Cold"
+echo
 if [[ "$DO_PURGE" == "1" ]] && command -v purge >/dev/null 2>&1; then
-  echo "> Running \`sudo purge\` before cold cache measurement..."
-  sudo purge
+  if ! sudo -n purge 2>/dev/null; then
+    echo "> WARNING: \`sudo -n purge\` failed (passwordless sudo unavailable). Falling back to Cold-Mapping (warm UBC soft-faults)."
+  else
+    echo "> Executed \`sudo -n purge\` before measurement (true NVMe cold read)."
+  fi
+else
+  echo "> \`DO_PURGE=0\`: measures Cold-Mapping (fresh mmap + soft page faults from warm UBC, NOT NVMe NAND)."
 fi
 "$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters 3 --cold --markdown
+echo
 
+echo "## 3. Phase 2 Quote-Aware Scan (\`--quote outside / inside\`)"
 echo
-echo "## 2. CPU (NEON) vs GPU (Metal) Crossover Sweep (Hot Unified Memory)"
+"$JRIP" bench "$TARGET_FILE" --quote outside --pattern "$PATTERN" --iters "$ITERS" --markdown
 echo
-for sz in "${SIZES[@]}"; do
-  f="${WORK_DIR}/synth_${sz}mb.jsonl"
-  echo "#### File Size: ${sz} MiB"
-  "$JRIP" bench "$f" --pattern "$PATTERN" --iters "$ITERS" --markdown
+"$JRIP" bench "$TARGET_FILE" --quote inside --pattern 'sk-proj-' --iters "$ITERS" --markdown
+echo
+
+echo "## 4. 9-Rule Multi-Pattern Scan (2-Byte Teddy NEON vs Metal SWAR)"
+echo
+RULES='sk-proj-,sk-ant-,AKIA,ghp_,gho_,github_pat_,xoxb-,AIza,-----BEGIN '
+"$JRIP" bench "$TARGET_FILE" --patterns "$RULES" --iters "$ITERS" --markdown
+echo
+"$JRIP" bench "$TARGET_FILE" --patterns "$RULES" --quote inside --iters "$ITERS" --markdown
+echo
+
+echo "## 5. JSONL Stage 1 Structural Index"
+echo
+"$JRIP" bench "$TARGET_FILE" --index --iters "$ITERS" --markdown
+echo
+"$JRIP" bench "$TARGET_FILE" --index --collect-newlines --iters "$ITERS" --markdown
+echo
+"$JRIP" bench "$TARGET_FILE" --index --scalars --collect-newlines --iters "$ITERS" --markdown
+echo
+
+if [[ "$SWEEP" == "1" ]]; then
+  echo "## 6. CPU (NEON-MT) vs GPU (Metal) Crossover Sweep (Hot Unified Memory)"
   echo
-done
+  for sz in "${SIZES[@]}"; do
+    f="${WORK_DIR}/synth_${sz}mb.jsonl"
+    echo "#### File Size: ${sz} MiB"
+    "$JRIP" bench "$f" --pattern "$PATTERN" --iters "$ITERS" --markdown
+    echo
+  done
+fi

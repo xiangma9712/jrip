@@ -256,9 +256,11 @@ pub fn scanMulti(
                 }
             }
             nl_count += 1;
-            in_quote = false;
-            odd_backslash = false;
-            continue;
+            if (opts.quote_mode != .any) {
+                in_quote = false;
+                odd_backslash = false;
+                continue;
+            }
         }
 
         const want_match = switch (opts.quote_mode) {

@@ -90,10 +90,11 @@ pub const BatchArena = struct {
         return self.buf[0..self.used];
     }
 
-    /// Returns the 16KB-rounded mapped length safe to pass to Metal `newBufferWithBytesNoCopy`.
+    /// Returns the persistent 16KB-rounded arena capacity so repeated `reset()` cycles
+    /// hit the same cached zero-copy `MTLBuffer` slot without LRU thrashing.
     pub fn alignedMappedLen(self: BatchArena) usize {
         if (self.used == 0) return 0;
-        return types.alignUp(self.used, types.apple_page_size);
+        return self.buf.len;
     }
 
     /// Maps an arena-global byte offset back to `(file_index, local_offset)` via binary search.

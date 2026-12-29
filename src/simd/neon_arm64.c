@@ -14,6 +14,39 @@
 #define JRIP_MAX_WORKERS 16
 #define JRIP_MT_MIN_BYTES (512u * 1024u)
 
+/* Exported Stage 1 nibble-LUT classifier tables (also verified by src/verify.zig). */
+const uint8_t jrip_stage1_lo_cls[16] = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x02, 0x0A, 0x10, 0x04, 0x12, 0x00, 0x00
+};
+const uint8_t jrip_stage1_hi_cls[16] = {
+    0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+static inline __attribute__((always_inline)) int jrip_memeq_inline(
+    const uint8_t *a,
+    const uint8_t *b,
+    size_t n
+) {
+    if (n <= 16) {
+        size_t i = 0;
+        while (i + 8 <= n) {
+            uint64_t va, vb;
+            memcpy(&va, a + i, 8);
+            memcpy(&vb, b + i, 8);
+            if (va != vb) return 0;
+            i += 8;
+        }
+        while (i < n) {
+            if (a[i] != b[i]) return 0;
+            i++;
+        }
+        return 1;
+    }
+    return memcmp(a, b, n) == 0;
+}
+
 uint32_t jrip_neon_pcore_count(void) {
     int n = 0;
 #ifdef __APPLE__
@@ -196,7 +229,7 @@ static void jrip_neon_scan_phase1_slice(
                 if (pos + pattern_len <= total_len) {
                     if (pattern_len <= 2 ||
                         (data[pos + last_off] == last_b &&
-                         memcmp(data + pos + 1, pattern + 1, pattern_len - 2) == 0)) {
+                         jrip_memeq_inline(data + pos + 1, pattern + 1, pattern_len - 2))) {
                         if (pattern_len != 2 || data[pos + 1] == last_b) {
                             if (do_collect_m) {
                                 if (m_written < match_cap) {
@@ -232,7 +265,7 @@ static void jrip_neon_scan_phase1_slice(
         if (pattern_len > 0 && b == pattern[0] && i + pattern_len <= total_len) {
             if (pattern_len == 1 ||
                 (data[i + pattern_len - 1] == pattern[pattern_len - 1] &&
-                 memcmp(data + i, pattern, pattern_len) == 0)) {
+                 jrip_memeq_inline(data + i, pattern, pattern_len))) {
                 if (do_collect_m) {
                     if (m_written < match_cap) {
                         out_match_offsets[m_written++] = (uint64_t)i;
@@ -276,7 +309,7 @@ void jrip_neon_scan_phase1(
 
 /* ---- Persistent P-core worker pool (VLDB '26 style chunk-parallel NEON) ---- */
 
-typedef struct __attribute__((aligned(64))) {
+typedef struct __attribute__((aligned(128))) {
     const uint8_t *data;
     size_t start;
     size_t end;
@@ -285,6 +318,8 @@ typedef struct __attribute__((aligned(64))) {
     size_t pattern_len;
     uint32_t collect_newlines;
     uint32_t collect_matches;
+    uint32_t stage1_collect_s;
+    uint32_t stage1_collect_nl;
     uint32_t quote_mode; /* 0 = any (Phase 1), 1 = outside_string, 2 = inside_string */
     uint32_t is_multi;
     const uint8_t *const *patterns;
@@ -401,9 +436,11 @@ static inline void jrip_neon_phase2_scalar_range(
                 }
             }
             (*nl_count_io)++;
-            in_q = 0;
-            odd_bs = 0;
-            continue;
+            if (quote_mode != 0) {
+                in_q = 0;
+                odd_bs = 0;
+                continue;
+            }
         }
 
         if (pattern_len > 0 && b == first_b && i + pattern_len <= total_len) {
@@ -565,7 +602,7 @@ static void jrip_neon_scan_phase2_slice(
         }
 
         if (pattern_len > 0) {
-            const uint64_t quote_filter = (quote_mode == 2) ? pre_in_quote : ~pre_in_quote;
+            const uint64_t quote_filter = ((quote_mode == 2) ? pre_in_quote : ~pre_in_quote) & ~nl_mask;
             if (quote_filter != 0) {
                 uint8x16_t f0 = vceqq_u8(b0, v_first);
                 uint8x16_t f1 = vceqq_u8(b1, v_first);
@@ -717,9 +754,11 @@ static inline void jrip_neon_multi_scalar_range(
                 }
             }
             (*nl_count_io)++;
-            in_q = 0;
-            odd_bs = 0;
-            continue;
+            if (quote_mode != 0) {
+                in_q = 0;
+                odd_bs = 0;
+                continue;
+            }
         }
 
         uint32_t pm = first_byte_mask[b];
@@ -733,7 +772,7 @@ static inline void jrip_neon_multi_scalar_range(
                     size_t plen = pattern_lens[p];
                     if (plen == 0 || i + plen > total_len) continue;
                     const uint8_t *pat = patterns[p];
-                    if (plen == 1 || (data[i + plen - 1] == pat[plen - 1] && memcmp(data + i, pat, plen) == 0)) {
+                    if (plen == 1 || (data[i + plen - 1] == pat[plen - 1] && jrip_memeq_inline(data + i, pat, plen))) {
                         if (do_collect_m) {
                             if (*m_written_io < match_cap) {
                                 out_matches[*m_written_io].offset = (uint64_t)i;
@@ -901,7 +940,7 @@ static void jrip_neon_scan_multi_slice(
 
             const uint64_t pre_in_quote = post_in_quote ^ unescaped_q;
             in_quote = (post_in_quote >> 63) & 1ULL;
-            quote_filter = (quote_mode == 2) ? pre_in_quote : ~pre_in_quote;
+            quote_filter = ((quote_mode == 2) ? pre_in_quote : ~pre_in_quote) & ~nl_mask;
         }
 
         if (nl_mask != 0) {
@@ -972,7 +1011,7 @@ static void jrip_neon_scan_multi_slice(
                         size_t plen = pattern_lens[p];
                         if (plen == 0 || pos + plen > total_len) continue;
                         const uint8_t *pat = patterns[p];
-                        if (plen == 1 || (data[pos + plen - 1] == pat[plen - 1] && memcmp(data + pos, pat, plen) == 0)) {
+                        if (plen == 1 || (data[pos + plen - 1] == pat[plen - 1] && jrip_memeq_inline(data + pos, pat, plen))) {
                             if (do_collect_m) {
                                 if (m_written < match_cap) {
                                     out_matches[m_written].offset = (uint64_t)pos;
@@ -1079,10 +1118,10 @@ static void *jrip_mt_worker_main(void *arg) {
                     slot->end,
                     slot->collect_matches,   /* include_scalars */
                     slot->collect_newlines,  /* collect_offsets */
-                    (slot->collect_newlines && slot->m_cap > 0) ? slot->m_buf : NULL,
-                    slot->collect_newlines ? slot->m_cap : 0,
-                    (slot->collect_newlines && slot->nl_cap > 0) ? slot->nl_buf : NULL,
-                    slot->collect_newlines ? slot->nl_cap : 0,
+                    (slot->stage1_collect_s && slot->m_cap > 0) ? slot->m_buf : NULL,
+                    slot->stage1_collect_s ? slot->m_cap : 0,
+                    (slot->stage1_collect_nl && slot->nl_cap > 0) ? slot->nl_buf : NULL,
+                    slot->stage1_collect_nl ? slot->nl_cap : 0,
                     &sres
                 );
                 slot->res.newline_count = sres.newline_count;
@@ -1362,47 +1401,62 @@ static void jrip_neon_scan_mt_impl(
     }
     pthread_mutex_unlock(&g_work_mutex);
 
-    /* Retry only slices whose local scratch buffer overflowed */
+    /* Retry only slices whose local scratch buffer overflowed (capped at remaining caller cap) */
+    size_t rem_nl = do_collect_nl ? newline_cap : 0;
+    size_t rem_m = do_collect_m ? match_cap : 0;
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
-        if (!slot->res.truncated) continue;
-        int need_retry = 0;
-        if (do_collect_nl && slot->res.newline_count > slot->nl_cap) {
-            if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, (size_t)slot->res.newline_count) == 0) {
-                need_retry = 1;
+        if (slot->res.truncated) {
+            int need_retry = 0;
+            size_t want_nl = (size_t)slot->res.newline_count;
+            if (want_nl > rem_nl) want_nl = rem_nl;
+            size_t want_m = (size_t)slot->res.match_count;
+            if (want_m > rem_m) want_m = rem_m;
+            if (do_collect_nl && want_nl > slot->nl_cap) {
+                if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, want_nl) == 0) {
+                    need_retry = 1;
+                }
+            }
+            if (do_collect_m && want_m > slot->m_cap) {
+                if (ensure_scratch_buf(&slot->m_buf, &slot->m_cap, want_m) == 0) {
+                    need_retry = 1;
+                }
+            }
+            if (need_retry && slot->end > slot->start) {
+                if (quote_mode == 0) {
+                    jrip_neon_scan_phase1_slice(
+                        slot->data, slot->start, slot->end, slot->total_len,
+                        slot->pattern, slot->pattern_len,
+                        slot->collect_newlines,
+                        slot->collect_newlines ? slot->nl_buf : NULL,
+                        slot->collect_newlines ? slot->nl_cap : 0,
+                        slot->collect_matches,
+                        slot->collect_matches ? slot->m_buf : NULL,
+                        slot->collect_matches ? slot->m_cap : 0,
+                        &slot->res
+                    );
+                } else {
+                    jrip_neon_scan_phase2_slice(
+                        slot->data, slot->start, slot->end, slot->total_len,
+                        slot->pattern, slot->pattern_len, slot->quote_mode,
+                        slot->collect_newlines,
+                        slot->collect_newlines ? slot->nl_buf : NULL,
+                        slot->collect_newlines ? slot->nl_cap : 0,
+                        slot->collect_matches,
+                        slot->collect_matches ? slot->m_buf : NULL,
+                        slot->collect_matches ? slot->m_cap : 0,
+                        &slot->res
+                    );
+                }
             }
         }
-        if (do_collect_m && slot->res.match_count > slot->m_cap) {
-            if (ensure_scratch_buf(&slot->m_buf, &slot->m_cap, (size_t)slot->res.match_count) == 0) {
-                need_retry = 1;
-            }
+        if (do_collect_nl) {
+            size_t consumed = (size_t)slot->res.newlines_written;
+            rem_nl = (consumed < rem_nl) ? (rem_nl - consumed) : 0;
         }
-        if (need_retry && slot->end > slot->start) {
-            if (quote_mode == 0) {
-                jrip_neon_scan_phase1_slice(
-                    slot->data, slot->start, slot->end, slot->total_len,
-                    slot->pattern, slot->pattern_len,
-                    slot->collect_newlines,
-                    slot->collect_newlines ? slot->nl_buf : NULL,
-                    slot->collect_newlines ? slot->nl_cap : 0,
-                    slot->collect_matches,
-                    slot->collect_matches ? slot->m_buf : NULL,
-                    slot->collect_matches ? slot->m_cap : 0,
-                    &slot->res
-                );
-            } else {
-                jrip_neon_scan_phase2_slice(
-                    slot->data, slot->start, slot->end, slot->total_len,
-                    slot->pattern, slot->pattern_len, slot->quote_mode,
-                    slot->collect_newlines,
-                    slot->collect_newlines ? slot->nl_buf : NULL,
-                    slot->collect_newlines ? slot->nl_cap : 0,
-                    slot->collect_matches,
-                    slot->collect_matches ? slot->m_buf : NULL,
-                    slot->collect_matches ? slot->m_cap : 0,
-                    &slot->res
-                );
-            }
+        if (do_collect_m) {
+            size_t consumed = (size_t)slot->res.matches_written;
+            rem_m = (consumed < rem_m) ? (rem_m - consumed) : 0;
         }
     }
 
@@ -1655,29 +1709,44 @@ void jrip_neon_scan_multi_mt(
     }
     pthread_mutex_unlock(&g_work_mutex);
 
+    size_t rem_nl = do_collect_nl ? newline_cap : 0;
+    size_t rem_m = do_collect_m ? match_cap : 0;
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
-        if (!slot->res.truncated) continue;
-        int need_retry = 0;
-        if (do_collect_nl && slot->res.newline_count > slot->nl_cap) {
-            if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, (size_t)slot->res.newline_count) == 0) need_retry = 1;
+        if (slot->res.truncated) {
+            int need_retry = 0;
+            size_t want_nl = (size_t)slot->res.newline_count;
+            if (want_nl > rem_nl) want_nl = rem_nl;
+            size_t want_m = (size_t)slot->res.match_count;
+            if (want_m > rem_m) want_m = rem_m;
+            if (do_collect_nl && want_nl > slot->nl_cap) {
+                if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, want_nl) == 0) need_retry = 1;
+            }
+            if (do_collect_m && want_m > slot->mm_cap) {
+                if (ensure_mm_buf(&slot->mm_buf, &slot->mm_cap, want_m) == 0) need_retry = 1;
+            }
+            if (need_retry && slot->end > slot->start) {
+                jrip_neon_scan_multi_slice(
+                    slot->data, slot->start, slot->end, slot->total_len,
+                    slot->patterns, slot->pattern_lens, slot->num_patterns, slot->quote_mode,
+                    slot->collect_newlines,
+                    slot->collect_newlines ? slot->nl_buf : NULL,
+                    slot->collect_newlines ? slot->nl_cap : 0,
+                    slot->collect_matches,
+                    slot->collect_matches ? slot->mm_buf : NULL,
+                    slot->collect_matches ? slot->mm_cap : 0,
+                    slot->pat_counts,
+                    &slot->res
+                );
+            }
         }
-        if (do_collect_m && slot->res.match_count > slot->mm_cap) {
-            if (ensure_mm_buf(&slot->mm_buf, &slot->mm_cap, (size_t)slot->res.match_count) == 0) need_retry = 1;
+        if (do_collect_nl) {
+            size_t consumed = (size_t)slot->res.newlines_written;
+            rem_nl = (consumed < rem_nl) ? (rem_nl - consumed) : 0;
         }
-        if (need_retry && slot->end > slot->start) {
-            jrip_neon_scan_multi_slice(
-                slot->data, slot->start, slot->end, slot->total_len,
-                slot->patterns, slot->pattern_lens, slot->num_patterns, slot->quote_mode,
-                slot->collect_newlines,
-                slot->collect_newlines ? slot->nl_buf : NULL,
-                slot->collect_newlines ? slot->nl_cap : 0,
-                slot->collect_matches,
-                slot->collect_matches ? slot->mm_buf : NULL,
-                slot->collect_matches ? slot->mm_cap : 0,
-                slot->pat_counts,
-                &slot->res
-            );
+        if (do_collect_m) {
+            size_t consumed = (size_t)slot->res.matches_written;
+            rem_m = (consumed < rem_m) ? (rem_m - consumed) : 0;
         }
     }
 
@@ -1832,16 +1901,8 @@ static void jrip_neon_index_stage1_slice(
      *   0x08: ':' (0x3A)
      *   0x10: '[' (0x5B), ']' (0x5D), '{' (0x7B), '}' (0x7D)
      */
-    static const uint8_t lo_cls[16] = {
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x02, 0x0A, 0x10, 0x04, 0x12, 0x00, 0x00
-    };
-    static const uint8_t hi_cls[16] = {
-        0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    };
-    const uint8x16_t v_lo_cls = vld1q_u8(lo_cls);
-    const uint8x16_t v_hi_cls = vld1q_u8(hi_cls);
+    const uint8x16_t v_lo_cls = vld1q_u8(jrip_stage1_lo_cls);
+    const uint8x16_t v_hi_cls = vld1q_u8(jrip_stage1_hi_cls);
     const uint8x16_t v_0f = vdupq_n_u8(0x0Fu);
     const uint8x16_t v_op_bits = vdupq_n_u8(0x1Cu);
     const uint8x16_t v_ws_bits = vdupq_n_u8(0x03u);
@@ -1927,7 +1988,7 @@ static void jrip_neon_index_stage1_slice(
 
         /* Skip LUT classification entirely when all 64 bytes are inside string literals (except `\n`). */
         uint64_t struct_mask = nl_mask;
-        if (include_scalars != 0 || (~pre_in_quote) != 0) {
+        if ((~pre_in_quote) != 0) {
             uint8x16_t c0 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b0, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b0, 4)));
             uint8x16_t c1 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b1, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b1, 4)));
             uint8x16_t c2 = vandq_u8(vqtbl1q_u8(v_lo_cls, vandq_u8(b2, v_0f)), vqtbl1q_u8(v_hi_cls, vshrq_n_u8(b2, 4)));
@@ -1954,6 +2015,8 @@ static void jrip_neon_index_stage1_slice(
                 struct_mask |= (scalar_bytes & follows_delim);
                 prev_was_delim = (delim >> 63) & 1ULL;
             }
+        } else if (include_scalars != 0) {
+            prev_was_delim = 0;
         }
 
         if (nl_mask != 0) {
@@ -2120,6 +2183,8 @@ void jrip_neon_index_stage1_mt(
         slot->is_multi = 2u;
         slot->collect_matches = include_scalars;
         slot->collect_newlines = (do_collect_s || do_collect_nl) ? 1u : 0u;
+        slot->stage1_collect_s = do_collect_s ? 1u : 0u;
+        slot->stage1_collect_nl = do_collect_nl ? 1u : 0u;
         memset(&slot->res, 0, sizeof(slot->res));
 
         if (do_collect_s && ensure_scratch_buf(&slot->m_buf, &slot->m_cap, init_s_cap) != 0) {
@@ -2172,33 +2237,48 @@ void jrip_neon_index_stage1_mt(
     }
     pthread_mutex_unlock(&g_work_mutex);
 
+    size_t rem_s = do_collect_s ? structural_cap : 0;
+    size_t rem_nl = do_collect_nl ? newline_cap : 0;
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
-        if (!slot->res.truncated) continue;
-        int need_retry = 0;
-        if (do_collect_s && slot->res.match_count > slot->m_cap) {
-            if (ensure_scratch_buf(&slot->m_buf, &slot->m_cap, (size_t)slot->res.match_count) == 0) need_retry = 1;
+        if (slot->res.truncated) {
+            int need_retry = 0;
+            size_t want_s = (size_t)slot->res.match_count;
+            if (want_s > rem_s) want_s = rem_s;
+            size_t want_nl = (size_t)slot->res.newline_count;
+            if (want_nl > rem_nl) want_nl = rem_nl;
+            if (do_collect_s && want_s > slot->m_cap) {
+                if (ensure_scratch_buf(&slot->m_buf, &slot->m_cap, want_s) == 0) need_retry = 1;
+            }
+            if (do_collect_nl && want_nl > slot->nl_cap) {
+                if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, want_nl) == 0) need_retry = 1;
+            }
+            if (need_retry && slot->end > slot->start) {
+                jrip_stage1_result_t sres;
+                jrip_neon_index_stage1_slice(
+                    slot->data, slot->start, slot->end,
+                    slot->collect_matches,
+                    slot->collect_newlines,
+                    do_collect_s ? slot->m_buf : NULL,
+                    do_collect_s ? slot->m_cap : 0,
+                    do_collect_nl ? slot->nl_buf : NULL,
+                    do_collect_nl ? slot->nl_cap : 0,
+                    &sres
+                );
+                slot->res.newline_count = sres.newline_count;
+                slot->res.newlines_written = sres.newlines_written;
+                slot->res.match_count = sres.structural_count;
+                slot->res.matches_written = sres.structurals_written;
+                slot->res.truncated = sres.truncated;
+            }
         }
-        if (do_collect_nl && slot->res.newline_count > slot->nl_cap) {
-            if (ensure_scratch_buf(&slot->nl_buf, &slot->nl_cap, (size_t)slot->res.newline_count) == 0) need_retry = 1;
+        if (do_collect_s) {
+            size_t consumed = (size_t)slot->res.matches_written;
+            rem_s = (consumed < rem_s) ? (rem_s - consumed) : 0;
         }
-        if (need_retry && slot->end > slot->start) {
-            jrip_stage1_result_t sres;
-            jrip_neon_index_stage1_slice(
-                slot->data, slot->start, slot->end,
-                slot->collect_matches,
-                slot->collect_newlines,
-                do_collect_s ? slot->m_buf : NULL,
-                do_collect_s ? slot->m_cap : 0,
-                do_collect_nl ? slot->nl_buf : NULL,
-                do_collect_nl ? slot->nl_cap : 0,
-                &sres
-            );
-            slot->res.newline_count = sres.newline_count;
-            slot->res.newlines_written = sres.newlines_written;
-            slot->res.match_count = sres.structural_count;
-            slot->res.matches_written = sres.structurals_written;
-            slot->res.truncated = sres.truncated;
+        if (do_collect_nl) {
+            size_t consumed = (size_t)slot->res.newlines_written;
+            rem_nl = (consumed < rem_nl) ? (rem_nl - consumed) : 0;
         }
     }
 

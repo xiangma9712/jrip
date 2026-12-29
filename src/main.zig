@@ -1,7 +1,94 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const Io = std.Io;
 const jrip = @import("jrip");
+
+const StdinAlignedBuf = struct {
+    buf: []align(std.heap.page_size_min) u8,
+    len: usize,
+
+    fn data(self: StdinAlignedBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn mappedLen(self: StdinAlignedBuf) usize {
+        if (self.len == 0) return 0;
+        return self.buf.len;
+    }
+
+    fn deinit(self: *StdinAlignedBuf) void {
+        if (self.buf.len > 0) {
+            jrip.metal.evictBuffer(self.buf.ptr, self.buf.len);
+            std.posix.munmap(self.buf);
+            self.buf = &.{};
+            self.len = 0;
+        }
+    }
+};
+
+fn readStdinAligned(gpa: std.mem.Allocator) !StdinAlignedBuf {
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+
+    var tmp: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(std.posix.STDIN_FILENO, &tmp, tmp.len);
+        if (n < 0) {
+            const e = std.posix.errno(n);
+            if (e == .INTR) continue;
+            return error.StdinReadFailed;
+        }
+        if (n == 0) break;
+        try raw.appendSlice(gpa, tmp[0..@intCast(n)]);
+    }
+
+    const cap = jrip.types.alignUp(@max(raw.items.len, jrip.types.apple_page_size), jrip.types.apple_page_size);
+    const mapped = try std.posix.mmap(
+        null,
+        cap,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (raw.items.len > 0) {
+        @memcpy(mapped[0..raw.items.len], raw.items);
+    }
+    return .{ .buf = mapped, .len = raw.items.len };
+}
+
+fn isStdinTty() bool {
+    return std.c.isatty(std.posix.STDIN_FILENO) != 0;
+}
+
+fn printErrorAndExit(err: anyerror) noreturn {
+    switch (err) {
+        error.InvalidEngine => {
+            std.debug.print("error: invalid --engine value (valid: auto, scalar, simd, neon, neon-mt, metal)\n", .{});
+            std.process.exit(2);
+        },
+        error.InvalidQuoteMode => {
+            std.debug.print("error: invalid --quote value (valid: any, outside, inside)\n", .{});
+            std.process.exit(2);
+        },
+        error.TooManyPatterns => {
+            std.debug.print("error: too many patterns (maximum is {d})\n", .{jrip.types.max_multi_patterns});
+            std.process.exit(2);
+        },
+        error.UnknownFlag, error.MissingOptionValue, error.InvalidArgument, error.EmptyPatternList => {
+            std.process.exit(2);
+        },
+        error.FileNotFound => {
+            std.debug.print("error: file not found or cannot be opened\n", .{});
+            std.process.exit(1);
+        },
+        else => {
+            std.debug.print("error: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        },
+    }
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -22,20 +109,41 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     const rest = args[2..];
 
+    if (std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "--version")) {
+        try out.print("jrip {s}\n", .{build_options.version});
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "info")) {
-        try cmdInfo(out);
+        cmdInfo(out, rest) catch |err| {
+            out.flush() catch {};
+            printErrorAndExit(err);
+        };
     } else if (std.mem.eql(u8, cmd, "scan")) {
-        try cmdScan(gpa, out, rest);
+        cmdScan(gpa, out, rest) catch |err| {
+            out.flush() catch {};
+            printErrorAndExit(err);
+        };
     } else if (std.mem.eql(u8, cmd, "count")) {
-        try cmdCount(gpa, out, rest);
+        cmdCount(gpa, out, rest) catch |err| {
+            out.flush() catch {};
+            printErrorAndExit(err);
+        };
     } else if (std.mem.eql(u8, cmd, "bench")) {
-        try cmdBench(gpa, out, rest);
+        cmdBench(gpa, out, rest) catch |err| {
+            out.flush() catch {};
+            printErrorAndExit(err);
+        };
     } else if (std.mem.eql(u8, cmd, "gen")) {
-        try cmdGen(gpa, io, out, rest);
+        cmdGen(gpa, io, out, rest) catch |err| {
+            out.flush() catch {};
+            printErrorAndExit(err);
+        };
     } else {
-        std.debug.print("Unknown subcommand: {s}\n\n", .{cmd});
+        std.debug.print("error: unknown subcommand: {s}\n\n", .{cmd});
         try printUsage(out);
-        std.process.exit(1);
+        try out.flush();
+        std.process.exit(2);
     }
 }
 
@@ -49,36 +157,60 @@ fn printUsage(w: *Io.Writer) !void {
         \\
         \\USAGE:
         \\  jrip info
-        \\  jrip scan  <pattern> <files...> [options]
-        \\  jrip count <files...> [options]
+        \\  jrip scan  <pattern> [files... | -] [options]
+        \\  jrip count [files... | -] [options]
         \\  jrip bench <files...> [options]
-        \\  jrip gen   --out <path> --size-mb <N>
+        \\  jrip gen   --out <path> [--size-mb <N>]
+        \\  jrip --version
         \\
         \\COMMON OPTIONS:
         \\  --engine <auto|scalar|simd|neon|neon-mt|metal> Execution backend (default: auto)
         \\  --quote  <any|outside|inside>           Phase 1 (any) or Phase 2 quote filter
-        \\  --gpu-threshold <bytes>                 Auto CPU/GPU crossover threshold (default: 4194304)
-        \\  --cold                                  Request cold-cache reads (F_NOCACHE / DONTNEED)
+        \\  --gpu-threshold <bytes>                 Auto CPU/GPU crossover threshold (default: 268435456 / 256 MiB)
+        \\  --cold                                  Request cold-mapping reads (F_NOCACHE / MADV_DONTNEED)
         \\
         \\SCAN OPTIONS:
-        \\  --offsets                               Print matched byte offsets
-        \\  --lines                                 Print Filter-First enclosing JSONL lines
-        \\  --limit <N>                             Max hits to print (default: 50)
+        \\  --offsets                               Print matched byte offsets (suppresses stdout summary)
+        \\  --lines                                 Print Filter-First enclosing JSONL lines (suppresses stdout summary)
+        \\  --limit <N>                             Max hits to print (default: 0 / unlimited)
+        \\  --                                      End of options
+        \\
+        \\COUNT OPTIONS:
+        \\  --pattern <str>                         Optional pattern to count alongside newlines
+        \\  --batch                                 Pack small files into a 16 KiB-aligned BatchArena
+        \\  --                                      End of options
         \\
         \\BENCH OPTIONS:
-        \\  --pattern <str>                         Pattern to match (default: "input_tokens")
+        \\  --pattern <str>                         Single pattern to match (default: "\"input_tokens\"" with quotes)
+        \\  --patterns <p1,p2,...>                  Multi-pattern 1-pass benchmark (up to 32 rules)
+        \\  --index                                 Benchmark JSONL Stage 1 structural index
+        \\  --scalars                               Include non-string scalar starts (with --index)
         \\  --iters <N>                             Measured iterations per engine (default: 10)
         \\  --warmup <N>                            Warmup runs for hot mode (default: 2)
-        \\  --collect-newlines                      Also extract every newline offset
+        \\  --collect-newlines                      Also extract newline/structural offsets
         \\  --markdown                              Output benchmark results as Markdown table
+        \\
+        \\GEN OPTIONS:
+        \\  --out <path>                            Output JSONL file path
+        \\  --size-mb <N>                           Target file size in MiB (>= 1, default: 16)
         \\
     );
 }
 
-fn cmdInfo(w: *Io.Writer) !void {
+fn cmdInfo(w: *Io.Writer, args: []const []const u8) !void {
+    for (args) |a| {
+        if (isHelp(a)) {
+            try w.writeAll("Usage: jrip info\n\nPrints hardware, page size, P-core, NEON, and Metal GPU capabilities.\n");
+            return;
+        }
+        if (std.mem.startsWith(u8, a, "-")) {
+            std.debug.print("error: unknown flag for info: {s}\n", .{a});
+            return error.UnknownFlag;
+        }
+    }
     const metal_ok = jrip.metal.isAvailable();
     try w.print(
-        \\jrip v0.1.0
+        \\jrip v{s}
         \\  arch:            {s}
         \\  os:              {s}
         \\  vm_page_size:    {d} bytes
@@ -88,6 +220,7 @@ fn cmdInfo(w: *Io.Writer) !void {
         \\  default_gpu_thr: {d} bytes ({d} MiB)
         \\
     , .{
+        build_options.version,
         @tagName(builtin.cpu.arch),
         @tagName(builtin.os.tag),
         jrip.mmap.hostPageSize(),
@@ -107,7 +240,8 @@ fn cmdScan(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !voi
     var cold = false;
     var show_offsets = false;
     var show_lines = false;
-    var limit: usize = 50;
+    var limit: usize = 0; // 0 = unlimited
+    var end_of_opts = false;
 
     var positional: std.ArrayList([]const u8) = .empty;
     defer positional.deinit(gpa);
@@ -115,52 +249,104 @@ fn cmdScan(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !voi
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--engine") and i + 1 < args.len) {
-            i += 1;
-            engine = jrip.Engine.parse(args[i]) orelse return error.InvalidEngine;
-        } else if (std.mem.eql(u8, a, "--quote") and i + 1 < args.len) {
-            i += 1;
-            quote_mode = jrip.QuoteMode.parse(args[i]) orelse return error.InvalidQuoteMode;
-        } else if (std.mem.eql(u8, a, "--gpu-threshold") and i + 1 < args.len) {
-            i += 1;
-            gpu_threshold = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--limit") and i + 1 < args.len) {
-            i += 1;
-            limit = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--cold")) {
-            cold = true;
-        } else if (std.mem.eql(u8, a, "--offsets")) {
-            show_offsets = true;
-        } else if (std.mem.eql(u8, a, "--lines")) {
-            show_lines = true;
-        } else if (isHelp(a)) {
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts and isHelp(a)) {
             try printUsage(w);
             return;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--engine")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --engine requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            engine = jrip.Engine.parse(args[i]) orelse return error.InvalidEngine;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--quote")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --quote requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            quote_mode = jrip.QuoteMode.parse(args[i]) orelse return error.InvalidQuoteMode;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--gpu-threshold")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --gpu-threshold requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            gpu_threshold = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--limit")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --limit requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            limit = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--cold")) {
+            cold = true;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--offsets")) {
+            show_offsets = true;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--lines")) {
+            show_lines = true;
+        } else if (!end_of_opts and std.mem.startsWith(u8, a, "-") and a.len > 1) {
+            std.debug.print("error: unknown flag for scan: {s}\n", .{a});
+            return error.UnknownFlag;
         } else {
             try positional.append(gpa, a);
         }
     }
 
-    if (positional.items.len < 2) {
-        std.debug.print("Usage: jrip scan <pattern> <files...> [options]\n", .{});
-        std.process.exit(1);
+    if (positional.items.len < 1) {
+        std.debug.print("Usage: jrip scan <pattern> [files... | -] [options]\n", .{});
+        return error.InvalidArgument;
     }
 
     const pattern = positional.items[0];
-    const files = positional.items[1..];
+    var files_buf: [1][]const u8 = .{"-"};
+    const files: []const []const u8 = if (positional.items.len >= 2)
+        positional.items[1..]
+    else if (!isStdinTty())
+        files_buf[0..]
+    else {
+        std.debug.print("Usage: jrip scan <pattern> [files... | -] [options]\n", .{});
+        return error.InvalidArgument;
+    };
 
     var total_bytes: u64 = 0;
     var total_newlines: u64 = 0;
     var total_matches: u64 = 0;
     var total_ns: u64 = 0;
     var printed: usize = 0;
+    var hit_limit = false;
     var last_engine: jrip.Engine = engine;
 
     for (files) |path| {
-        var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
-        defer mapped.close();
+        const is_stdin = std.mem.eql(u8, path, "-");
+        var stdin_buf: StdinAlignedBuf = .{ .buf = &.{}, .len = 0 };
+        var mapped: jrip.MappedFile = undefined;
+        var mapped_open = false;
+        defer {
+            if (is_stdin) stdin_buf.deinit();
+            if (mapped_open) mapped.close();
+        }
 
-        var res = try jrip.scanBufferOwned(gpa, mapped.data(), mapped.mapped_len, .{
+        const buf_data: []const u8 = if (is_stdin) blk: {
+            stdin_buf = try readStdinAligned(gpa);
+            break :blk stdin_buf.data();
+        } else blk: {
+            mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
+                std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
+                return err;
+            };
+            mapped_open = true;
+            break :blk mapped.data();
+        };
+        const mlen: usize = if (is_stdin) stdin_buf.mappedLen() else mapped.mapped_len;
+        const display_path: []const u8 = if (is_stdin) "<stdin>" else path;
+
+        var res = try jrip.scanBufferOwned(gpa, buf_data, mlen, .{
             .engine = engine,
             .quote_mode = quote_mode,
             .pattern = pattern,
@@ -178,35 +364,47 @@ fn cmdScan(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !voi
 
         if (show_offsets or show_lines) {
             for (res.match_offsets) |off| {
-                if (printed >= limit) break;
+                if (limit > 0 and printed >= limit) {
+                    hit_limit = true;
+                    break;
+                }
                 if (show_lines) {
-                    const line = jrip.extractEnclosingLine(mapped.data(), @intCast(off));
+                    const line = jrip.extractEnclosingLine(buf_data, @intCast(off));
                     if (show_offsets) {
-                        try w.print("{s}:{d}: {s}\n", .{ path, off, line });
+                        try w.print("{s}:{d}: {s}\n", .{ display_path, off, line });
                     } else {
                         try w.print("{s}\n", .{line});
                     }
                 } else {
-                    try w.print("{s}:{d}\n", .{ path, off });
+                    try w.print("{s}:{d}\n", .{ display_path, off });
                 }
                 printed += 1;
             }
         }
     }
 
-    const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
-    const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
-    try w.print(
-        "summary: files={d} bytes={d} lines={d} matches={d} engine={s} elapsed={d:.3}ms throughput={d:.2} GB/s\n",
-        .{ files.len, total_bytes, total_newlines, total_matches, last_engine.name(), sec * 1000.0, gbps },
-    );
+    if (hit_limit) {
+        std.debug.print("note: output limited to {d} matches (--limit {d}; total={d})\n", .{ printed, limit, total_matches });
+    }
+
+    if (!show_offsets and !show_lines) {
+        const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
+        const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
+        try w.print(
+            "summary: files={d} bytes={d} lines={d} matches={d} engine={s} elapsed={d:.3}ms throughput={d:.2} GB/s\n",
+            .{ files.len, total_bytes, total_newlines, total_matches, last_engine.name(), sec * 1000.0, gbps },
+        );
+    }
 }
 
 fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
     var engine: jrip.Engine = .auto;
+    var quote_mode: jrip.QuoteMode = .any;
+    var gpu_threshold: usize = jrip.types.default_gpu_threshold_bytes;
     var pattern: []const u8 = "";
     var cold = false;
     var use_batch = false;
+    var end_of_opts = false;
 
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(gpa);
@@ -214,24 +412,60 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--engine") and i + 1 < args.len) {
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts and isHelp(a)) {
+            try printUsage(w);
+            return;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--engine")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --engine requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             engine = jrip.Engine.parse(args[i]) orelse return error.InvalidEngine;
-        } else if (std.mem.eql(u8, a, "--pattern") and i + 1 < args.len) {
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--quote")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --quote requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            quote_mode = jrip.QuoteMode.parse(args[i]) orelse return error.InvalidQuoteMode;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--gpu-threshold")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --gpu-threshold requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+            gpu_threshold = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--pattern")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --pattern requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             pattern = args[i];
-        } else if (std.mem.eql(u8, a, "--cold")) {
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--cold")) {
             cold = true;
-        } else if (std.mem.eql(u8, a, "--batch")) {
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--batch")) {
             use_batch = true;
+        } else if (!end_of_opts and std.mem.startsWith(u8, a, "-") and a.len > 1) {
+            std.debug.print("error: unknown flag for count: {s}\n", .{a});
+            return error.UnknownFlag;
         } else {
             try files.append(gpa, a);
         }
     }
 
     if (files.items.len == 0) {
-        std.debug.print("Usage: jrip count <files...> [--pattern <pat>] [--engine <e>] [--batch]\n", .{});
-        std.process.exit(1);
+        if (!isStdinTty()) {
+            try files.append(gpa, "-");
+        } else {
+            std.debug.print("Usage: jrip count [files... | -] [--pattern <pat>] [--quote <mode>] [--engine <e>] [--batch]\n", .{});
+            return error.InvalidArgument;
+        }
     }
 
     var total_bytes: u64 = 0;
@@ -239,18 +473,30 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     var total_m: u64 = 0;
     var total_ns: u64 = 0;
 
-    if (use_batch and files.items.len > 1) {
+    const has_stdin = blk: {
+        for (files.items) |p| {
+            if (std.mem.eql(u8, p, "-")) break :blk true;
+        }
+        break :blk false;
+    };
+
+    if (use_batch and files.items.len > 1 and !has_stdin) {
         var arena_batch = try jrip.BatchArena.init(gpa, 32 * 1024 * 1024);
         defer arena_batch.deinit();
 
         for (files.items, 0..) |path, fidx| {
-            var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
+            var mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
+                std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
+                return err;
+            };
             defer mapped.close();
 
             if (mapped.len > arena_batch.capacity() / 2) {
                 const st = try jrip.scanBuffer(gpa, mapped.data(), mapped.mapped_len, .{
                     .engine = engine,
+                    .quote_mode = quote_mode,
                     .pattern = pattern,
+                    .gpu_threshold_bytes = gpu_threshold,
                     .collect_newlines = false,
                     .collect_matches = false,
                 }, .{});
@@ -264,7 +510,9 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             if (!(try arena_batch.tryAppendBytes(fidx, mapped.data()))) {
                 const st = try jrip.scanBuffer(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), .{
                     .engine = engine,
+                    .quote_mode = quote_mode,
                     .pattern = pattern,
+                    .gpu_threshold_bytes = gpu_threshold,
                     .collect_newlines = false,
                     .collect_matches = false,
                 }, .{});
@@ -279,7 +527,9 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         if (arena_batch.used > 0) {
             const st = try jrip.scanBuffer(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), .{
                 .engine = engine,
+                .quote_mode = quote_mode,
                 .pattern = pattern,
+                .gpu_threshold_bytes = gpu_threshold,
                 .collect_newlines = false,
                 .collect_matches = false,
             }, .{});
@@ -290,11 +540,33 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         }
     } else {
         for (files.items) |path| {
-            var mapped = try jrip.MappedFile.open(path, .{ .cold_hint = cold });
-            defer mapped.close();
-            const st = try jrip.scanBuffer(gpa, mapped.data(), mapped.mapped_len, .{
+            const is_stdin = std.mem.eql(u8, path, "-");
+            var stdin_buf: StdinAlignedBuf = .{ .buf = &.{}, .len = 0 };
+            var mapped: jrip.MappedFile = undefined;
+            var mapped_open = false;
+            defer {
+                if (is_stdin) stdin_buf.deinit();
+                if (mapped_open) mapped.close();
+            }
+
+            const buf_data: []const u8 = if (is_stdin) blk: {
+                stdin_buf = try readStdinAligned(gpa);
+                break :blk stdin_buf.data();
+            } else blk: {
+                mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
+                    std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
+                    return err;
+                };
+                mapped_open = true;
+                break :blk mapped.data();
+            };
+            const mlen: usize = if (is_stdin) stdin_buf.mappedLen() else mapped.mapped_len;
+
+            const st = try jrip.scanBuffer(gpa, buf_data, mlen, .{
                 .engine = engine,
+                .quote_mode = quote_mode,
                 .pattern = pattern,
+                .gpu_threshold_bytes = gpu_threshold,
                 .collect_newlines = false,
                 .collect_matches = false,
             }, .{});
@@ -351,19 +623,47 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--pattern") and i + 1 < args.len) {
+        if (isHelp(a)) {
+            try printUsage(w);
+            return;
+        } else if (std.mem.eql(u8, a, "--pattern")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --pattern requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             pattern = args[i];
-        } else if (std.mem.eql(u8, a, "--patterns") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--patterns")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --patterns requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             patterns_csv = args[i];
-        } else if (std.mem.eql(u8, a, "--quote") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--quote")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --quote requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             quote_mode = jrip.QuoteMode.parse(args[i]) orelse return error.InvalidQuoteMode;
-        } else if (std.mem.eql(u8, a, "--iters") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--iters")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --iters requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
-            iters = @max(1, try std.fmt.parseInt(usize, args[i], 10));
-        } else if (std.mem.eql(u8, a, "--warmup") and i + 1 < args.len) {
+            const parsed = try std.fmt.parseInt(usize, args[i], 10);
+            if (parsed < 1) {
+                std.debug.print("error: --iters must be >= 1\n", .{});
+                return error.InvalidArgument;
+            }
+            iters = parsed;
+        } else if (std.mem.eql(u8, a, "--warmup")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --warmup requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             warmup = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, a, "--cold")) {
@@ -376,14 +676,17 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             include_scalars = true;
         } else if (std.mem.eql(u8, a, "--markdown")) {
             markdown = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            std.debug.print("error: unknown flag for bench: {s}\n", .{a});
+            return error.UnknownFlag;
         } else {
             try files.append(gpa, a);
         }
     }
 
     if (files.items.len == 0) {
-        std.debug.print("Usage: jrip bench <files...> [--pattern <pat>] [--patterns <p1,p2,...>] [--quote <mode>] [--iters N] [--cold] [--markdown]\n", .{});
-        std.process.exit(1);
+        std.debug.print("Usage: jrip bench <files...> [--pattern <pat>] [--patterns <p1,p2,...>] [--index] [--quote <mode>] [--iters N] [--cold] [--markdown]\n", .{});
+        return error.InvalidArgument;
     }
 
     if (index_mode) {
@@ -499,6 +802,10 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
 
                     const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
                     hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                    if (collect_nl) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             } else {
                 for (files.items) |p| {
@@ -522,6 +829,10 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
 
                     const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
                     hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                    if (collect_nl) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             }
             last_hash = hasher.final();
@@ -552,7 +863,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         });
     }
 
-    const mode_label = if (cold) "COLD (F_NOCACHE/DONTNEED)" else "HOT (OS Page Cache / Unified Memory)";
+    const mode_label = if (cold) "COLD-MAPPING (warm UBC soft-faults unless purged)" else "HOT (OS Page Cache / Unified Memory)";
     if (markdown) {
         try w.print("### jrip Benchmark — {s}\n", .{mode_label});
         try w.print("- Corpus: `{d}` file(s), `{d:.2} MiB` (`{d}` bytes), pattern=`{s}`, quote=`{s}`, iters=`{d}`\n", .{
@@ -576,6 +887,11 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
             const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            var gpu_buf: [24]u8 = undefined;
+            const gpu_str = if (r.engine == .metal)
+                try std.fmt.bufPrint(&gpu_buf, "{d:.3}", .{gpu_ms})
+            else
+                "-";
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
             const verify_label = if (!r.verified)
@@ -584,13 +900,13 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
                 (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
             else
                 "PASS";
-            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {d:.3} | {d} | {d} | {s} |\n", .{
+            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {s} | {d} | {d} | {s} |\n", .{
                 r.engine.name(),
                 gbps_p50,
                 gbps_min,
                 p50_s * 1000.0,
                 p99_ms,
-                gpu_ms,
+                gpu_str,
                 r.newlines,
                 r.matches,
                 verify_label,
@@ -613,6 +929,11 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
             const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            var gpu_buf: [24]u8 = undefined;
+            const gpu_str = if (r.engine == .metal)
+                try std.fmt.bufPrint(&gpu_buf, "{d:.3}", .{gpu_ms})
+            else
+                "-";
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
             const verify_label = if (!r.verified)
@@ -621,13 +942,13 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
                 (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
             else
                 "PASS";
-            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {d:>11.3} | {d:>8} | {d:>8} | {s}\n", .{
+            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {s:>11} | {d:>8} | {d:>8} | {s}\n", .{
                 r.engine.name(),
                 gbps_p50,
                 gbps_min,
                 p50_s * 1000.0,
                 p99_ms,
-                gpu_ms,
+                gpu_str,
                 r.newlines,
                 r.matches,
                 verify_label,
@@ -636,7 +957,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     }
 }
 
-/// Generates a realistic skewed-line-length, high-escape-density Agent JSONL test file.
+/// Benchmarks single-pass multi-pattern scanning (up to 32 comma-separated rules).
 fn cmdBenchMulti(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
@@ -653,7 +974,10 @@ fn cmdBenchMulti(
     defer pats.deinit(gpa);
     var it_tok = std.mem.splitScalar(u8, csv, ',');
     while (it_tok.next()) |tok| {
-        if (tok.len > 0 and pats.items.len < jrip.types.max_multi_patterns) {
+        if (tok.len > 0) {
+            if (pats.items.len >= jrip.types.max_multi_patterns) {
+                return error.TooManyPatterns;
+            }
             try pats.append(gpa, tok);
         }
     }
@@ -761,6 +1085,10 @@ fn cmdBenchMulti(
                     for (0..pats.items.len) |p| counts_buf[p] += per_counts[p];
                     const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
                     hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                    if (collect_nl) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             } else {
                 for (file_paths) |p| {
@@ -783,6 +1111,10 @@ fn cmdBenchMulti(
                     for (0..pats.items.len) |idx| counts_buf[idx] += per_counts[idx];
                     const mw: usize = @intCast(@min(st.matches_written, m_buf.len));
                     hasher.update(std.mem.sliceAsBytes(m_buf[0..mw]));
+                    if (collect_nl) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             }
             last_hash = hasher.final();
@@ -813,7 +1145,7 @@ fn cmdBenchMulti(
         });
     }
 
-    const mode_label = if (cold) "COLD (F_NOCACHE/DONTNEED)" else "HOT (OS Page Cache / Unified Memory)";
+    const mode_label = if (cold) "COLD-MAPPING (warm UBC soft-faults unless purged)" else "HOT (OS Page Cache / Unified Memory)";
     if (!markdown) {
         try w.print("Multi-Pattern Mode: {s} | Patterns: {d} | Size: {d:.2} MiB | Quote: {s} | Iters: {d}\n", .{
             mode_label,
@@ -830,6 +1162,11 @@ fn cmdBenchMulti(
             const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
             const p99_ms = @as(f64, @floatFromInt(r.p99_ns)) / 1e6;
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            var gpu_buf: [24]u8 = undefined;
+            const gpu_str = if (r.engine == .metal)
+                try std.fmt.bufPrint(&gpu_buf, "{d:.3}", .{gpu_ms})
+            else
+                "-";
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
             const verify_label = if (!r.verified)
@@ -838,8 +1175,8 @@ fn cmdBenchMulti(
                 (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
             else
                 "PASS";
-            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {d:>11.3} | {d:>8} | {d:>8} | {s}\n", .{
-                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, p99_ms, gpu_ms, r.newlines, r.matches, verify_label,
+            try w.print("{s:<8} | {d:>9.2} | {d:>9.2} | {d:>8.3} | {d:>8.3} | {s:>11} | {d:>8} | {d:>8} | {s}\n", .{
+                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, p99_ms, gpu_str, r.newlines, r.matches, verify_label,
             });
         }
     } else {
@@ -849,6 +1186,11 @@ fn cmdBenchMulti(
             const p50_s = @as(f64, @floatFromInt(@max(r.p50_ns, 1))) / 1e9;
             const min_s = @as(f64, @floatFromInt(@max(r.min_ns, 1))) / 1e9;
             const gpu_ms = @as(f64, @floatFromInt(r.gpu_p50_ns)) / 1e6;
+            var gpu_buf: [24]u8 = undefined;
+            const gpu_str = if (r.engine == .metal)
+                try std.fmt.bufPrint(&gpu_buf, "{d:.3}", .{gpu_ms})
+            else
+                "-";
             const gbps_p50 = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / p50_s;
             const gbps_min = (@as(f64, @floatFromInt(r.bytes)) / 1e9) / min_s;
             const verify_label = if (!r.verified)
@@ -857,14 +1199,14 @@ fn cmdBenchMulti(
                 (if (r.used_zero_copy) "PASS(zc)" else "PASS(cp)")
             else
                 "PASS";
-            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {d:.3} | {d} | {d} | {s} |\n", .{
-                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, gpu_ms, r.newlines, r.matches, verify_label,
+            try w.print("| `{s}` | {d:.2} | {d:.2} | {d:.3} | {s} | {d} | {d} | {s} |\n", .{
+                r.engine.name(), gbps_p50, gbps_min, p50_s * 1000.0, gpu_str, r.newlines, r.matches, verify_label,
             });
         }
     }
 }
 
-/// Generates a realistic skewed-line-length, high-escape-density Agent JSONL test file.
+/// Benchmarks the JSONL Stage 1 structural indexer (with or without scalar starts).
 fn cmdBenchStage1(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
@@ -953,6 +1295,10 @@ fn cmdBenchStage1(
                     last_s += st.structural_count;
                     const sw: usize = @intCast(@min(st.structurals_written, s_buf.len));
                     hasher.update(std.mem.sliceAsBytes(s_buf[0..sw]));
+                    if (collect_offsets) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             } else {
                 for (file_paths) |p| {
@@ -970,6 +1316,10 @@ fn cmdBenchStage1(
                     last_s += st.structural_count;
                     const sw: usize = @intCast(@min(st.structurals_written, s_buf.len));
                     hasher.update(std.mem.sliceAsBytes(s_buf[0..sw]));
+                    if (collect_offsets) {
+                        const nlw: usize = @intCast(@min(st.newlines_written, nl_buf.len));
+                        hasher.update(std.mem.sliceAsBytes(nl_buf[0..nlw]));
+                    }
                 }
             }
             last_hash = hasher.final();
@@ -1037,23 +1387,48 @@ fn cmdBenchStage1(
 
 /// Generates a realistic skewed-line-length, high-escape-density Agent JSONL test file.
 fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u8) !void {
-    var out_path: []const u8 = "synthetic_agent.jsonl";
+    if (args.len == 0) {
+        std.debug.print("Usage: jrip gen --out <path> [--size-mb <N>]\n", .{});
+        return error.InvalidArgument;
+    }
+
+    var out_path: ?[]const u8 = null;
     var size_mb: usize = 16;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
+        if (isHelp(a)) {
+            try w.writeAll("Usage: jrip gen --out <path> [--size-mb <N>]\n\nGenerates a synthetic skewed-line-length Agent JSONL corpus.\n");
+            return;
+        } else if (std.mem.eql(u8, a, "--out")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --out requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
             out_path = args[i];
-        } else if (std.mem.eql(u8, a, "--size-mb") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--size-mb")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("error: --size-mb requires a value\n", .{});
+                return error.MissingOptionValue;
+            }
             i += 1;
-            size_mb = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+            const parsed = try std.fmt.parseInt(usize, args[i], 10);
+            if (parsed < 1) {
+                std.debug.print("error: --size-mb must be >= 1\n", .{});
+                return error.InvalidArgument;
+            }
+            size_mb = parsed;
+        } else {
+            std.debug.print("error: unknown argument for gen: {s}\n", .{a});
+            return error.UnknownFlag;
         }
     }
 
+    const path = out_path orelse "synthetic_agent.jsonl";
     const target_bytes: usize = size_mb * 1024 * 1024;
-    var file = try Io.Dir.cwd().createFile(io, out_path, .{});
+    var file = try Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
 
     var file_buf: [256 * 1024]u8 = undefined;
@@ -1133,7 +1508,7 @@ fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u
 
     try out.flush();
     try w.print("generated {s}: {d} lines, {d:.2} MiB ({d} bytes)\n", .{
-        out_path,
+        path,
         line_idx,
         @as(f64, @floatFromInt(written)) / (1024.0 * 1024.0),
         written,

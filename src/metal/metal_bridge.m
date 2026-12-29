@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <mach/vm_page_size.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -77,126 +78,180 @@ static uint64_t g_cache_last_use[JRIP_INPUT_CACHE_SLOTS];
 static uint64_t g_cache_clock = 0;
 static char g_device_name[128] = "unavailable";
 static int g_initialized = 0;
+static _Atomic int g_ready = 0;
 
-int jrip_metal_init(const char *msl_source, size_t msl_len) {
-    if (g_initialized) {
-        return (g_phase1_pipeline != nil) ? 0 : -1;
-    }
-
-    @autoreleasepool {
-        g_initialized = 1;
-        g_device = MTLCreateSystemDefaultDevice();
-        if (g_device == nil) {
-            return -1;
-        }
-
-        const char *name_utf8 = [[g_device name] UTF8String];
-        if (name_utf8 != NULL) {
-            strncpy(g_device_name, name_utf8, sizeof(g_device_name) - 1);
-            g_device_name[sizeof(g_device_name) - 1] = '\0';
-        }
-
-        g_queue = [g_device newCommandQueue];
-        if (g_queue == nil) {
-            return -2;
-        }
-
-        NSString *src = [[NSString alloc] initWithBytes:msl_source
-                                                 length:msl_len
-                                               encoding:NSUTF8StringEncoding];
-        if (src == nil) {
-            return -3;
-        }
-
-        NSError *err = nil;
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:opts error:&err];
-        if (lib == nil) {
-            if (err != nil) {
-                fprintf(stderr, "jrip metal compile error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-            return -4;
-        }
-
-        id<MTLFunction> fn_phase1 = [lib newFunctionWithName:@"jrip_scan_phase1"];
-        if (fn_phase1 == nil) {
-            return -5;
-        }
-        g_phase1_pipeline = [g_device newComputePipelineStateWithFunction:fn_phase1 error:&err];
-        if (g_phase1_pipeline == nil) {
-            if (err != nil) {
-                fprintf(stderr, "jrip metal pipeline error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-            return -6;
-        }
-
-        id<MTLFunction> fn_q1 = [lib newFunctionWithName:@"jrip_quote_pass1"];
-        if (fn_q1 != nil) {
-            g_quote_pass1_pipeline = [g_device newComputePipelineStateWithFunction:fn_q1 error:&err];
-            if (g_quote_pass1_pipeline == nil && err != nil) {
-                fprintf(stderr, "jrip metal quote_pass1 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-        }
-        id<MTLFunction> fn_qpre = [lib newFunctionWithName:@"jrip_quote_prefix_scan"];
-        if (fn_qpre != nil) {
-            g_quote_prefix_pipeline = [g_device newComputePipelineStateWithFunction:fn_qpre error:&err];
-            if (g_quote_prefix_pipeline == nil && err != nil) {
-                fprintf(stderr, "jrip metal quote_prefix pipeline error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-        }
-        id<MTLFunction> fn_p2 = [lib newFunctionWithName:@"jrip_scan_phase2"];
-        if (fn_p2 != nil) {
-            g_phase2_pipeline = [g_device newComputePipelineStateWithFunction:fn_p2 error:&err];
-            if (g_phase2_pipeline == nil && err != nil) {
-                fprintf(stderr, "jrip metal phase2 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-        }
-        id<MTLFunction> fn_mp1 = [lib newFunctionWithName:@"jrip_scan_multi_phase1"];
-        if (fn_mp1 != nil) {
-            g_multi_phase1_pipeline = [g_device newComputePipelineStateWithFunction:fn_mp1 error:&err];
-            if (g_multi_phase1_pipeline == nil && err != nil) {
-                fprintf(stderr, "jrip metal multi_phase1 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
-            }
-        }
-
-        g_stats_buf = [g_device newBufferWithLength:sizeof(JripAtomicStatsHost)
-                                            options:MTLResourceStorageModeShared];
-        g_multi_stats_buf = [g_device newBufferWithLength:sizeof(JripMultiStatsHost)
-                                                  options:MTLResourceStorageModeShared];
-        g_multi_pat_buf = [g_device newBufferWithLength:sizeof(JripMultiPatTableHost)
-                                                options:MTLResourceStorageModeShared];
-        g_dummy_buf = [g_device newBufferWithLength:64
-                                            options:MTLResourceStorageModeShared];
-        g_pat_cap = 4096;
-        g_pat_buf = [g_device newBufferWithLength:g_pat_cap
-                                          options:MTLResourceStorageModeShared];
-        if (g_stats_buf == nil || g_dummy_buf == nil || g_pat_buf == nil) {
-            return -7;
-        }
-
-        return 0;
-    }
-}
-
-int jrip_metal_is_available(void) {
-    return (g_device != nil && g_phase1_pipeline != nil) ? 1 : 0;
-}
-
-const char *jrip_metal_device_name(void) {
-    return g_device_name;
-}
-
-void jrip_metal_evict_buffer(const void *data, size_t mapped_len) {
-    (void)mapped_len;
+static void evict_overlapping_locked(const void *data, size_t mapped_len) {
     if (data == NULL) return;
-    pthread_mutex_lock(&g_pool_mutex);
+    uintptr_t req_start = (uintptr_t)data;
+    uintptr_t req_end = (req_start > UINTPTR_MAX - mapped_len) ? UINTPTR_MAX : (req_start + mapped_len);
     for (int i = 0; i < JRIP_INPUT_CACHE_SLOTS; ++i) {
-        if (g_cache_ptrs[i] == data) {
+        if (g_cache_bufs[i] == nil) continue;
+        int match = 0;
+        if (mapped_len == 0) {
+            match = (g_cache_ptrs[i] == data);
+        } else {
+            uintptr_t s_start = (uintptr_t)g_cache_ptrs[i];
+            uintptr_t s_len = (uintptr_t)g_cache_lens[i];
+            uintptr_t s_end = (s_start > UINTPTR_MAX - s_len) ? UINTPTR_MAX : (s_start + s_len);
+            match = (s_start < req_end && req_start < s_end);
+        }
+        if (match) {
             g_cache_bufs[i] = nil;
             g_cache_ptrs[i] = NULL;
             g_cache_lens[i] = 0;
             g_cache_last_use[i] = 0;
         }
+    }
+}
+
+int jrip_metal_init(const char *msl_source, size_t msl_len) {
+    if (atomic_load_explicit(&g_ready, memory_order_acquire) != 0) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_pool_mutex);
+    if (atomic_load_explicit(&g_ready, memory_order_relaxed) != 0) {
+        pthread_mutex_unlock(&g_pool_mutex);
+        return 0;
+    }
+    if (g_initialized) {
+        pthread_mutex_unlock(&g_pool_mutex);
+        return -1;
+    }
+
+    int rc = 0;
+    @autoreleasepool {
+        do {
+            g_initialized = 1;
+            g_device = MTLCreateSystemDefaultDevice();
+            if (g_device == nil) {
+                rc = -1;
+                break;
+            }
+
+            const char *name_utf8 = [[g_device name] UTF8String];
+            if (name_utf8 != NULL) {
+                strncpy(g_device_name, name_utf8, sizeof(g_device_name) - 1);
+                g_device_name[sizeof(g_device_name) - 1] = '\0';
+            }
+
+            g_queue = [g_device newCommandQueue];
+            if (g_queue == nil) {
+                rc = -2;
+                break;
+            }
+
+            NSString *src = [[NSString alloc] initWithBytes:msl_source
+                                                     length:msl_len
+                                                   encoding:NSUTF8StringEncoding];
+            if (src == nil) {
+                rc = -3;
+                break;
+            }
+
+            NSError *err = nil;
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:opts error:&err];
+            if (lib == nil) {
+                if (err != nil) {
+                    fprintf(stderr, "jrip metal compile error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+                rc = -4;
+                break;
+            }
+
+            id<MTLFunction> fn_phase1 = [lib newFunctionWithName:@"jrip_scan_phase1"];
+            if (fn_phase1 == nil) {
+                rc = -5;
+                break;
+            }
+            g_phase1_pipeline = [g_device newComputePipelineStateWithFunction:fn_phase1 error:&err];
+            if (g_phase1_pipeline == nil) {
+                if (err != nil) {
+                    fprintf(stderr, "jrip metal pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+                rc = -6;
+                break;
+            }
+
+            id<MTLFunction> fn_q1 = [lib newFunctionWithName:@"jrip_quote_pass1"];
+            if (fn_q1 != nil) {
+                g_quote_pass1_pipeline = [g_device newComputePipelineStateWithFunction:fn_q1 error:&err];
+                if (g_quote_pass1_pipeline == nil && err != nil) {
+                    fprintf(stderr, "jrip metal quote_pass1 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+            }
+            id<MTLFunction> fn_qpre = [lib newFunctionWithName:@"jrip_quote_prefix_scan"];
+            if (fn_qpre != nil) {
+                g_quote_prefix_pipeline = [g_device newComputePipelineStateWithFunction:fn_qpre error:&err];
+                if (g_quote_prefix_pipeline == nil && err != nil) {
+                    fprintf(stderr, "jrip metal quote_prefix pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+            }
+            id<MTLFunction> fn_p2 = [lib newFunctionWithName:@"jrip_scan_phase2"];
+            if (fn_p2 != nil) {
+                g_phase2_pipeline = [g_device newComputePipelineStateWithFunction:fn_p2 error:&err];
+                if (g_phase2_pipeline == nil && err != nil) {
+                    fprintf(stderr, "jrip metal phase2 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+            }
+            id<MTLFunction> fn_mp1 = [lib newFunctionWithName:@"jrip_scan_multi_phase1"];
+            if (fn_mp1 != nil) {
+                g_multi_phase1_pipeline = [g_device newComputePipelineStateWithFunction:fn_mp1 error:&err];
+                if (g_multi_phase1_pipeline == nil && err != nil) {
+                    fprintf(stderr, "jrip metal multi_phase1 pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                }
+            }
+
+            g_stats_buf = [g_device newBufferWithLength:sizeof(JripAtomicStatsHost)
+                                                options:MTLResourceStorageModeShared];
+            g_multi_stats_buf = [g_device newBufferWithLength:sizeof(JripMultiStatsHost)
+                                                      options:MTLResourceStorageModeShared];
+            g_multi_pat_buf = [g_device newBufferWithLength:sizeof(JripMultiPatTableHost)
+                                                    options:MTLResourceStorageModeShared];
+            g_dummy_buf = [g_device newBufferWithLength:64
+                                                options:MTLResourceStorageModeShared];
+            g_pat_cap = 4096;
+            g_pat_buf = [g_device newBufferWithLength:g_pat_cap
+                                              options:MTLResourceStorageModeShared];
+            if (g_stats_buf == nil || g_dummy_buf == nil || g_pat_buf == nil ||
+                g_multi_stats_buf == nil || g_multi_pat_buf == nil) {
+                rc = -7;
+                break;
+            }
+
+            atomic_store_explicit(&g_ready, 1, memory_order_release);
+        } while (0);
+    }
+    pthread_mutex_unlock(&g_pool_mutex);
+    return rc;
+}
+
+int jrip_metal_is_available(void) {
+    return (atomic_load_explicit(&g_ready, memory_order_acquire) != 0) ? 1 : 0;
+}
+
+const char *jrip_metal_bridge_device_name(void) {
+    if (atomic_load_explicit(&g_ready, memory_order_acquire) == 0) {
+        return "unavailable";
+    }
+    return g_device_name;
+}
+
+void jrip_metal_evict_buffer(const void *data, size_t mapped_len) {
+    if (data == NULL) return;
+    pthread_mutex_lock(&g_pool_mutex);
+    evict_overlapping_locked(data, mapped_len);
+    pthread_mutex_unlock(&g_pool_mutex);
+}
+
+void jrip_metal_bridge_clear_cache(void) {
+    pthread_mutex_lock(&g_pool_mutex);
+    for (int i = 0; i < JRIP_INPUT_CACHE_SLOTS; ++i) {
+        g_cache_bufs[i] = nil;
+        g_cache_ptrs[i] = NULL;
+        g_cache_lens[i] = 0;
+        g_cache_last_use[i] = 0;
     }
     pthread_mutex_unlock(&g_pool_mutex);
 }
@@ -217,7 +272,8 @@ static int jrip_metal_scan_impl(
     jrip_metal_result_t *out_res
 ) {
     memset(out_res, 0, sizeof(*out_res));
-    if (g_device == nil || g_queue == nil || g_phase1_pipeline == nil) {
+    if (atomic_load_explicit(&g_ready, memory_order_acquire) == 0 ||
+        g_device == nil || g_queue == nil || g_phase1_pipeline == nil) {
         return -1;
     }
     if (quote_mode != 0 && (g_quote_pass1_pipeline == nil || g_quote_prefix_pipeline == nil || g_phase2_pipeline == nil)) {
@@ -225,6 +281,12 @@ static int jrip_metal_scan_impl(
     }
     if (valid_len == 0) {
         return 0;
+    }
+    if (valid_len > JRIP_METAL_MAX_BYTES) {
+        return -5;
+    }
+    if (pattern_len > (size_t)UINT32_MAX) {
+        return -4;
     }
 
     @autoreleasepool {
@@ -268,6 +330,7 @@ static int jrip_metal_scan_impl(
                                                            options:MTLResourceStorageModeShared
                                                        deallocator:nil];
                     if (input_buf != nil) {
+                        evict_overlapping_locked(data, mapped_len);
                         g_cache_ptrs[evict_idx] = data;
                         g_cache_lens[evict_idx] = mapped_len;
                         g_cache_bufs[evict_idx] = input_buf;
@@ -309,10 +372,16 @@ static int jrip_metal_scan_impl(
 
             BOOL want_nl = (collect_newlines && out_newline_offsets != NULL && newline_cap > 0);
             BOOL want_m = (collect_matches && out_match_offsets != NULL && match_cap > 0);
+            size_t eff_nl_cap = want_nl ? (newline_cap > (size_t)UINT32_MAX ? (size_t)UINT32_MAX : newline_cap) : 0;
+            size_t eff_m_cap = want_m ? (match_cap > (size_t)UINT32_MAX ? (size_t)UINT32_MAX : match_cap) : 0;
 
             id<MTLBuffer> nl_buf = g_dummy_buf;
             if (want_nl) {
-                const size_t nl_bytes = newline_cap * sizeof(uint64_t);
+                size_t nl_bytes = 0;
+                if (__builtin_mul_overflow(eff_nl_cap, sizeof(uint64_t), &nl_bytes)) {
+                    rc = -4;
+                    break;
+                }
                 if (g_nl_buf == nil || nl_bytes > g_nl_cap_bytes) {
                     id<MTLBuffer> next_nl = [g_device newBufferWithLength:nl_bytes
                                                                   options:MTLResourceStorageModeShared];
@@ -328,7 +397,11 @@ static int jrip_metal_scan_impl(
 
             id<MTLBuffer> m_buf = g_dummy_buf;
             if (want_m) {
-                const size_t m_bytes = match_cap * sizeof(uint64_t);
+                size_t m_bytes = 0;
+                if (__builtin_mul_overflow(eff_m_cap, sizeof(uint64_t), &m_bytes)) {
+                    rc = -4;
+                    break;
+                }
                 if (g_m_buf == nil || m_bytes > g_m_cap_bytes) {
                     id<MTLBuffer> next_m = [g_device newBufferWithLength:m_bytes
                                                                  options:MTLResourceStorageModeShared];
@@ -347,8 +420,8 @@ static int jrip_metal_scan_impl(
             params.pattern_len = (uint32_t)pattern_len;
             params.collect_newlines = want_nl ? 1u : 0u;
             params.collect_matches = want_m ? 1u : 0u;
-            params.newline_cap = (uint32_t)(newline_cap > UINT32_MAX ? UINT32_MAX : newline_cap);
-            params.match_cap = (uint32_t)(match_cap > UINT32_MAX ? UINT32_MAX : match_cap);
+            params.newline_cap = (uint32_t)eff_nl_cap;
+            params.match_cap = (uint32_t)eff_m_cap;
             params.quote_mode = quote_mode;
 
             id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
@@ -406,6 +479,11 @@ static int jrip_metal_scan_impl(
                     threadsPerThreadgroup:MTLSizeMake(q1_tg, 1, 1)];
 
                 /* Prefix Scan: single 256-thread threadgroup (implicit barrier in serial encoder) */
+                if ([g_quote_prefix_pipeline maxTotalThreadsPerThreadgroup] < 256) {
+                    [enc endEncoding];
+                    rc = -3;
+                    break;
+                }
                 [enc setComputePipelineState:g_quote_prefix_pipeline];
                 [enc setBuffer:g_trans_buf offset:0 atIndex:0];
                 [enc setBytes:&num_chunks length:sizeof(num_chunks) atIndex:1];
@@ -537,15 +615,21 @@ int jrip_metal_scan_multi(
     jrip_metal_result_t *out_res
 ) {
     memset(out_res, 0, sizeof(*out_res));
-    if (num_patterns > 32) num_patterns = 32;
+    if (num_patterns > 32) {
+        return -4;
+    }
     if (out_pattern_counts != NULL) {
         memset(out_pattern_counts, 0, num_patterns * sizeof(uint64_t));
     }
-    if (g_device == nil || g_queue == nil || g_multi_phase1_pipeline == nil || g_multi_pat_buf == nil || g_multi_stats_buf == nil) {
+    if (atomic_load_explicit(&g_ready, memory_order_acquire) == 0 ||
+        g_device == nil || g_queue == nil || g_multi_phase1_pipeline == nil || g_multi_pat_buf == nil || g_multi_stats_buf == nil) {
         return -1;
     }
     if (valid_len == 0) {
         return 0;
+    }
+    if (valid_len > JRIP_METAL_MAX_BYTES) {
+        return -5;
     }
 
     @autoreleasepool {
@@ -589,6 +673,7 @@ int jrip_metal_scan_multi(
                                                            options:MTLResourceStorageModeShared
                                                        deallocator:nil];
                     if (input_buf != nil) {
+                        evict_overlapping_locked(data, mapped_len);
                         g_cache_ptrs[evict_idx] = data;
                         g_cache_lens[evict_idx] = mapped_len;
                         g_cache_bufs[evict_idx] = input_buf;
@@ -621,7 +706,7 @@ int jrip_metal_scan_multi(
             for (uint32_t p = 0; p < num_patterns; ++p) {
                 size_t plen = pattern_lens[p];
                 if (plen == 0 || patterns[p] == NULL) continue;
-                if (byte_off + plen > sizeof(tbl->pat_bytes)) {
+                if (plen > sizeof(tbl->pat_bytes) || byte_off > sizeof(tbl->pat_bytes) - plen) {
                     rc = -4;
                     break;
                 }
@@ -655,14 +740,31 @@ int jrip_metal_scan_multi(
             tbl->has_len1 = has_len1;
             tbl->unique_second_count = usc;
 
+            /* Guarantee 32-bit atomic match_count cannot overflow: valid_len * max_per_byte <= JRIP_METAL_MAX_BYTES */
+            uint32_t max_per_byte = 1u;
+            for (int b = 0; b < 256; ++b) {
+                uint32_t pc = (uint32_t)__builtin_popcount(tbl->first_byte_mask[b]);
+                if (pc > max_per_byte) max_per_byte = pc;
+            }
+            if (valid_len > (JRIP_METAL_MAX_BYTES / (size_t)max_per_byte)) {
+                rc = -5;
+                break;
+            }
+
             memset([g_multi_stats_buf contents], 0, sizeof(JripMultiStatsHost));
 
             BOOL want_nl = (collect_newlines && out_newline_offsets != NULL && newline_cap > 0);
             BOOL want_m = (collect_matches && out_matches != NULL && match_cap > 0);
+            size_t eff_nl_cap = want_nl ? (newline_cap > (size_t)UINT32_MAX ? (size_t)UINT32_MAX : newline_cap) : 0;
+            size_t eff_m_cap = want_m ? (match_cap > (size_t)UINT32_MAX ? (size_t)UINT32_MAX : match_cap) : 0;
 
             id<MTLBuffer> nl_buf = g_dummy_buf;
             if (want_nl) {
-                const size_t nl_bytes = newline_cap * sizeof(uint64_t);
+                size_t nl_bytes = 0;
+                if (__builtin_mul_overflow(eff_nl_cap, sizeof(uint64_t), &nl_bytes)) {
+                    rc = -4;
+                    break;
+                }
                 if (g_nl_buf == nil || nl_bytes > g_nl_cap_bytes) {
                     id<MTLBuffer> next_nl = [g_device newBufferWithLength:nl_bytes options:MTLResourceStorageModeShared];
                     if (next_nl == nil) {
@@ -677,7 +779,11 @@ int jrip_metal_scan_multi(
 
             id<MTLBuffer> m_buf = g_dummy_buf;
             if (want_m) {
-                const size_t m_bytes = match_cap * sizeof(jrip_metal_multi_match_t);
+                size_t m_bytes = 0;
+                if (__builtin_mul_overflow(eff_m_cap, sizeof(jrip_metal_multi_match_t), &m_bytes)) {
+                    rc = -4;
+                    break;
+                }
                 if (g_m_buf == nil || m_bytes > g_m_cap_bytes) {
                     id<MTLBuffer> next_m = [g_device newBufferWithLength:m_bytes options:MTLResourceStorageModeShared];
                     if (next_m == nil) {
@@ -695,8 +801,8 @@ int jrip_metal_scan_multi(
             params.pattern_len = num_patterns;
             params.collect_newlines = want_nl ? 1u : 0u;
             params.collect_matches = want_m ? 1u : 0u;
-            params.newline_cap = (uint32_t)(newline_cap > UINT32_MAX ? UINT32_MAX : newline_cap);
-            params.match_cap = (uint32_t)(match_cap > UINT32_MAX ? UINT32_MAX : match_cap);
+            params.newline_cap = (uint32_t)eff_nl_cap;
+            params.match_cap = (uint32_t)eff_m_cap;
             params.quote_mode = 0u;
 
             id<MTLCommandBuffer> cmd = [g_queue commandBuffer];

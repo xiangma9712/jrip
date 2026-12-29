@@ -15,12 +15,16 @@ pub fn nowNs() u64 {
     return sec * 1_000_000_000 + nsec;
 }
 
+pub fn isZeroCopyEligible(data: []const u8, mapped_len: usize) bool {
+    return data.len > 0 and
+        mapped_len >= data.len and
+        (mapped_len % types.apple_page_size) == 0 and
+        (@intFromPtr(data.ptr) % types.apple_page_size) == 0;
+}
+
 /// Chooses the optimal concrete execution engine for `(len, opts)`.
-///
-/// Auto routing policy:
-/// - Phase 2 quote-aware mode currently routes to NEON/SIMD 2-pass engine.
-/// - Phase 1 with `len >= gpu_threshold_bytes` and Metal GPU available routes to `.metal`.
-/// - Otherwise routes to `.neon` on ARM64 (or `.simd` on x86_64).
+/// Kept for callers that only have input length; internal buffer dispatchers use
+/// `resolveEngineForBuffer` so alignment and GPU size guards are respected.
 pub fn resolveEngine(len: usize, opts: types.ScanOptions) types.Engine {
     if (opts.engine != .auto) return opts.engine;
 
@@ -31,11 +35,36 @@ pub fn resolveEngine(len: usize, opts: types.ScanOptions) types.Engine {
 
     // On Apple Silicon M1 Base, P-core PMULL Phase 2 (`neon-mt`) beats GPU Phase 2
     // across all measured sizes; route Phase 1 >= threshold to Metal GPU.
-    if (opts.quote_mode == .any and len >= threshold and metal.isAvailable()) {
+    if (opts.quote_mode == .any and len >= threshold and len <= metal.max_gpu_input_bytes and metal.isAvailable()) {
         return .metal;
     }
     if (simd.hasHardwareNeon()) {
         if (len >= 512 * 1024) {
+            return .neon_mt;
+        }
+        return .neon;
+    }
+    return .simd;
+}
+
+fn resolveEngineForBuffer(data: []const u8, mapped_len: usize, opts: types.ScanOptions) types.Engine {
+    if (opts.engine != .auto) return opts.engine;
+
+    const threshold = if (opts.gpu_threshold_bytes == 0)
+        types.default_gpu_threshold_bytes
+    else
+        opts.gpu_threshold_bytes;
+
+    if (opts.quote_mode == .any and
+        data.len >= threshold and
+        data.len <= metal.max_gpu_input_bytes and
+        isZeroCopyEligible(data, mapped_len) and
+        metal.isAvailable())
+    {
+        return .metal;
+    }
+    if (simd.hasHardwareNeon()) {
+        if (data.len >= 512 * 1024) {
             return .neon_mt;
         }
         return .neon;
@@ -51,7 +80,7 @@ pub fn scanBuffer(
     opts: types.ScanOptions,
     out: types.ScanOutput,
 ) !types.ScanStats {
-    const chosen = resolveEngine(data.len, opts);
+    const chosen = resolveEngineForBuffer(data, mapped_len, opts);
     const t0 = nowNs();
 
     var stats = switch (chosen) {
@@ -59,7 +88,19 @@ pub fn scanBuffer(
         .simd => try simd.scanPortableSimd(allocator, data, opts, out),
         .neon => try simd.scanNeon(allocator, data, opts, out),
         .neon_mt => try simd.scanNeonMt(allocator, data, opts, out),
-        .metal => try metal.scan(data, mapped_len, opts, out),
+        .metal => metal.scan(data, mapped_len, opts, out) catch |err| {
+            if (opts.engine == .auto and err == error.MetalInputTooLarge) {
+                if (simd.hasHardwareNeon()) {
+                    const st = if (data.len >= 512 * 1024)
+                        try simd.scanNeonMt(allocator, data, opts, out)
+                    else
+                        try simd.scanNeon(allocator, data, opts, out);
+                    return st;
+                }
+                return try simd.scanPortableSimd(allocator, data, opts, out);
+            }
+            return err;
+        },
         .auto => unreachable,
     };
 
@@ -90,13 +131,20 @@ pub fn scanBufferOwned(
     });
 
     if (stats.truncated) {
+        const first_ns = stats.elapsed_ns;
         if (opts.collect_newlines and stats.newline_count > nl_cap) {
-            if (nl_buf.len > 0) allocator.free(nl_buf);
+            if (nl_buf.len > 0) {
+                allocator.free(nl_buf);
+                nl_buf = &.{};
+            }
             nl_cap = @intCast(stats.newline_count);
             nl_buf = try allocator.alloc(u64, nl_cap);
         }
         if (opts.collect_matches and stats.match_count > m_cap) {
-            if (m_buf.len > 0) allocator.free(m_buf);
+            if (m_buf.len > 0) {
+                allocator.free(m_buf);
+                m_buf = &.{};
+            }
             m_cap = @intCast(stats.match_count);
             m_buf = try allocator.alloc(u64, m_cap);
         }
@@ -104,25 +152,26 @@ pub fn scanBufferOwned(
             .newline_offsets = nl_buf,
             .match_offsets = m_buf,
         });
+        stats.elapsed_ns += first_ns;
     }
 
-    // Shrink slices to exact written lengths
-    const final_nl: []u64 = if (opts.collect_newlines and stats.newlines_written > 0)
-        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
-    else blk: {
-        if (nl_buf.len > 0) allocator.free(nl_buf);
-        break :blk &.{};
-    };
-    const final_m: []u64 = if (opts.collect_matches and stats.matches_written > 0)
-        try allocator.realloc(m_buf, @intCast(stats.matches_written))
-    else blk: {
-        if (m_buf.len > 0) allocator.free(m_buf);
-        break :blk &.{};
-    };
+    // Shrink slices in-place so errdefer always owns the exact live allocations.
+    if (opts.collect_newlines and stats.newlines_written > 0) {
+        nl_buf = try allocator.realloc(nl_buf, @intCast(stats.newlines_written));
+    } else if (nl_buf.len > 0) {
+        allocator.free(nl_buf);
+        nl_buf = &.{};
+    }
+    if (opts.collect_matches and stats.matches_written > 0) {
+        m_buf = try allocator.realloc(m_buf, @intCast(stats.matches_written));
+    } else if (m_buf.len > 0) {
+        allocator.free(m_buf);
+        m_buf = &.{};
+    }
 
     return .{
-        .newline_offsets = final_nl,
-        .match_offsets = final_m,
+        .newline_offsets = nl_buf,
+        .match_offsets = m_buf,
         .stats = stats,
         .allocator = allocator,
     };
@@ -140,15 +189,34 @@ pub fn scanFileOwned(
     return scanBufferOwned(allocator, mapped.data(), mapped.mapped_len, scan_opts);
 }
 
+fn totalPatternBytes(patterns: []const []const u8) usize {
+    var total: usize = 0;
+    for (patterns) |p| total +|= p.len;
+    return total;
+}
+
 pub fn scanMulti(
     data: []const u8,
     mapped_len: usize,
     opts: types.MultiScanOptions,
     out: types.MultiScanOutput,
 ) !types.MultiScanStats {
+    if (opts.patterns.len > types.max_multi_patterns) {
+        return error.TooManyPatterns;
+    }
+    const threshold = if (opts.gpu_threshold_bytes == 0)
+        types.default_gpu_threshold_bytes
+    else
+        opts.gpu_threshold_bytes;
+
     const chosen: types.Engine = if (opts.engine != .auto)
         opts.engine
-    else if (opts.quote_mode == .any and data.len >= (if (opts.gpu_threshold_bytes == 0) types.default_gpu_threshold_bytes else opts.gpu_threshold_bytes) and metal.isAvailable())
+    else if (opts.quote_mode == .any and
+        data.len >= threshold and
+        data.len <= metal.max_gpu_input_bytes and
+        isZeroCopyEligible(data, mapped_len) and
+        totalPatternBytes(opts.patterns) <= 2048 and
+        metal.isAvailable())
         .metal
     else if (simd.hasHardwareNeon() and data.len >= 512 * 1024)
         .neon_mt
@@ -162,10 +230,23 @@ pub fn scanMulti(
         .scalar, .simd => scalar.scanMulti(data, opts, out),
         .neon => simd.scanMultiNeon(data, opts, out),
         .neon_mt => simd.scanMultiNeonMt(data, opts, out),
-        .metal => if (opts.quote_mode == .any)
-            try metal.scanMulti(data, mapped_len, opts, out)
-        else
-            simd.scanMultiNeonMt(data, opts, out),
+        .metal => blk: {
+            if (opts.quote_mode != .any) {
+                return error.MetalMultiPhase2NotImplemented;
+            }
+            break :blk metal.scanMulti(data, mapped_len, opts, out) catch |err| {
+                if (opts.engine == .auto and err == error.MetalInputTooLarge) {
+                    if (simd.hasHardwareNeon()) {
+                        break :blk if (data.len >= 512 * 1024)
+                            simd.scanMultiNeonMt(data, opts, out)
+                        else
+                            simd.scanMultiNeon(data, opts, out);
+                    }
+                    break :blk scalar.scanMulti(data, opts, out);
+                }
+                return err;
+            };
+        },
         .auto => unreachable,
     };
     const t1 = nowNs();
@@ -179,7 +260,10 @@ pub fn scanMultiOwned(
     mapped_len: usize,
     opts: types.MultiScanOptions,
 ) !types.OwnedMultiScanResult {
-    const np = @min(opts.patterns.len, types.max_multi_patterns);
+    if (opts.patterns.len > types.max_multi_patterns) {
+        return error.TooManyPatterns;
+    }
+    const np = opts.patterns.len;
     var nl_cap: usize = if (opts.collect_newlines) @max(data.len / 256, 1024) else 0;
     var m_cap: usize = if (opts.collect_matches and np > 0) @max(data.len / 4096, 1024) else 0;
 
@@ -197,13 +281,20 @@ pub fn scanMultiOwned(
     });
 
     if (stats.truncated) {
+        const first_ns = stats.elapsed_ns;
         if (opts.collect_newlines and stats.newline_count > nl_cap) {
-            if (nl_buf.len > 0) allocator.free(nl_buf);
+            if (nl_buf.len > 0) {
+                allocator.free(nl_buf);
+                nl_buf = &.{};
+            }
             nl_cap = @intCast(stats.newline_count);
             nl_buf = try allocator.alloc(u64, nl_cap);
         }
         if (opts.collect_matches and stats.match_count > m_cap) {
-            if (m_buf.len > 0) allocator.free(m_buf);
+            if (m_buf.len > 0) {
+                allocator.free(m_buf);
+                m_buf = &.{};
+            }
             m_cap = @intCast(stats.match_count);
             m_buf = try allocator.alloc(types.MultiMatch, m_cap);
         }
@@ -212,31 +303,32 @@ pub fn scanMultiOwned(
             .matches = m_buf,
             .pattern_counts = counts,
         });
+        stats.elapsed_ns += first_ns;
     }
 
-    const final_nl: []u64 = if (opts.collect_newlines and stats.newlines_written > 0)
-        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
-    else blk: {
-        if (nl_buf.len > 0) allocator.free(nl_buf);
-        break :blk &.{};
-    };
-    const final_m: []types.MultiMatch = if (opts.collect_matches and stats.matches_written > 0)
-        try allocator.realloc(m_buf, @intCast(stats.matches_written))
-    else blk: {
-        if (m_buf.len > 0) allocator.free(m_buf);
-        break :blk &.{};
-    };
+    if (opts.collect_newlines and stats.newlines_written > 0) {
+        nl_buf = try allocator.realloc(nl_buf, @intCast(stats.newlines_written));
+    } else if (nl_buf.len > 0) {
+        allocator.free(nl_buf);
+        nl_buf = &.{};
+    }
+    if (opts.collect_matches and stats.matches_written > 0) {
+        m_buf = try allocator.realloc(m_buf, @intCast(stats.matches_written));
+    } else if (m_buf.len > 0) {
+        allocator.free(m_buf);
+        m_buf = &.{};
+    }
 
     return .{
-        .newline_offsets = final_nl,
-        .matches = final_m,
+        .newline_offsets = nl_buf,
+        .matches = m_buf,
         .pattern_counts = counts,
         .stats = stats,
         .allocator = allocator,
     };
 }
 
-/// simdjson-compatible Stage 1 structural index builder.
+/// JSONL Stage 1 structural index builder (inspired by simdjson; newline-delimited, no UTF-8 validation).
 pub fn indexStage1(
     data: []const u8,
     opts: types.Stage1Options,
@@ -283,13 +375,20 @@ pub fn indexStage1Owned(
     });
 
     if (stats.truncated) {
+        const first_ns = stats.elapsed_ns;
         if (opts.collect_offsets and stats.structural_count > s_cap) {
-            if (s_buf.len > 0) allocator.free(s_buf);
+            if (s_buf.len > 0) {
+                allocator.free(s_buf);
+                s_buf = &.{};
+            }
             s_cap = @intCast(stats.structural_count);
             s_buf = try allocator.alloc(u64, s_cap);
         }
         if (opts.collect_offsets and stats.newline_count > nl_cap) {
-            if (nl_buf.len > 0) allocator.free(nl_buf);
+            if (nl_buf.len > 0) {
+                allocator.free(nl_buf);
+                nl_buf = &.{};
+            }
             nl_cap = @intCast(stats.newline_count);
             nl_buf = try allocator.alloc(u64, nl_cap);
         }
@@ -297,24 +396,25 @@ pub fn indexStage1Owned(
             .structural_offsets = s_buf,
             .newline_offsets = nl_buf,
         });
+        stats.elapsed_ns += first_ns;
     }
 
-    const final_s: []u64 = if (opts.collect_offsets and stats.structurals_written > 0)
-        try allocator.realloc(s_buf, @intCast(stats.structurals_written))
-    else blk: {
-        if (s_buf.len > 0) allocator.free(s_buf);
-        break :blk &.{};
-    };
-    const final_nl: []u64 = if (opts.collect_offsets and stats.newlines_written > 0)
-        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
-    else blk: {
-        if (nl_buf.len > 0) allocator.free(nl_buf);
-        break :blk &.{};
-    };
+    if (opts.collect_offsets and stats.structurals_written > 0) {
+        s_buf = try allocator.realloc(s_buf, @intCast(stats.structurals_written));
+    } else if (s_buf.len > 0) {
+        allocator.free(s_buf);
+        s_buf = &.{};
+    }
+    if (opts.collect_offsets and stats.newlines_written > 0) {
+        nl_buf = try allocator.realloc(nl_buf, @intCast(stats.newlines_written));
+    } else if (nl_buf.len > 0) {
+        allocator.free(nl_buf);
+        nl_buf = &.{};
+    }
 
     return .{
-        .structural_offsets = final_s,
-        .newline_offsets = final_nl,
+        .structural_offsets = s_buf,
+        .newline_offsets = nl_buf,
         .stats = stats,
         .allocator = allocator,
     };

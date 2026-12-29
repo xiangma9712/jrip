@@ -55,4 +55,5 @@ test {
     _ = metal;
     _ = dispatcher;
     _ = structural;
+    _ = @import("verify.zig");
 }

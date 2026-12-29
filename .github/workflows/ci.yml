@@ -5,27 +5,92 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig build test --summary all
-      - run: zig build -Doptimize=ReleaseFast
-      - run: zig build -Dtarget=aarch64-macos -Dneon=true -Dmetal=false -Doptimize=ReleaseFast
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-linux-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'tests/**') }}
+          restore-keys: zig-linux-
+      - name: Check formatting
+        run: zig fmt --check src build.zig
+      - name: Test (Debug)
+        run: zig build test --summary all
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Build (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast
+      - name: Cross-compile aarch64-macos (NEON)
+        run: zig build -Dtarget=aarch64-macos -Dneon=true -Dmetal=false -Doptimize=ReleaseFast
+      - name: Cross-compile aarch64-linux-gnu (NEON)
+        run: zig build -Dtarget=aarch64-linux-gnu -Dneon=true -Dmetal=false -Doptimize=ReleaseFast
 
   macos-arm64:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig build test --summary all
-      - run: zig build -Doptimize=ReleaseFast
-      - run: ./zig-out/bin/jrip info
-      - run: ./zig-out/bin/jrip gen --out /tmp/ci_test.jsonl --size-mb 4
-      - run: ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --iters 3 --markdown
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-macos-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'tests/**') }}
+          restore-keys: zig-macos-
+      - name: Check formatting
+        run: zig fmt --check src build.zig
+      - name: Compile Metal shader offline (MSL syntax & warnings gate)
+        run: xcrun -sdk macosx metal -Wall -c src/metal/kernels.metal -o /tmp/kernels.air && rm -f /tmp/kernels.air
+      - name: Test (Debug — includes formal proofs, fuzzing & C11 ABI)
+        run: zig build test --summary all
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Test (ReleaseFast)
+        run: zig build test -Doptimize=ReleaseFast --summary all
+      - name: Build (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast
+      - name: External C11 consumer link smoke test
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror \
+            -Izig-out/include tests/c_abi_test.c \
+            -Lzig-out/lib -ljrip \
+            -framework Foundation -framework Metal \
+            -o /tmp/ext_c_test
+          /tmp/ext_c_test
+          rm -f /tmp/ext_c_test
+      - name: CLI Smoke & Verification Suite
+        run: |
+          INFO=$(./zig-out/bin/jrip info)
+          echo "$INFO"
+          if echo "$INFO" | grep -q "metal_gpu:.*unavailable"; then
+            echo "::warning::Metal GPU unavailable on this runner; runtime Metal tests skipped (MSL offline compile passed)"
+          fi
+          ./zig-out/bin/jrip --version
+          ./zig-out/bin/jrip count --help >/dev/null
+          ./zig-out/bin/jrip bench --help >/dev/null
+          ./zig-out/bin/jrip gen --help >/dev/null
+          printf '{"a":1}\n' | ./zig-out/bin/jrip scan '"a"' --lines | grep -q '{"a":1}'
+          ./zig-out/bin/jrip gen --out /tmp/ci_test.jsonl --size-mb 4
+          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --iters 3 --markdown
+          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --quote inside --pattern 'sk-proj-' --iters 3 --markdown
+          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --patterns 'sk-proj-,sk-ant-,AKIA,ghp_,gho_,github_pat_,xoxb-,AIza,-----BEGIN ' --iters 3 --markdown
+          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --index --scalars --collect-newlines --iters 3 --markdown

@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-macos
+            zig_target: aarch64-macos.14.0
+            os: macos-15
+            flags: -Dmetal=true -Dneon=true
+          - target: x86_64-linux
+            zig_target: x86_64-linux-gnu
+            os: ubuntu-latest
+            flags: -Dmetal=false -Dneon=false
+          - target: aarch64-linux
+            zig_target: aarch64-linux-gnu
+            os: ubuntu-latest
+            flags: -Dmetal=false -Dneon=true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches build.zig.zon version
+        run: |
+          VER=$(grep -E '\.version\s*=' build.zig.zon | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != "v${VER}" ]]; then
+            echo "Tag ${TAG} does not match build.zig.zon version v${VER}" >&2
+            exit 1
+          fi
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build release artifact (${{ matrix.target }})
+        run: |
+          zig build -Dtarget=${{ matrix.zig_target }} ${{ matrix.flags }} -Doptimize=ReleaseFast
+          NAME="jrip-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}/bin" "dist/${NAME}/lib" "dist/${NAME}/include"
+          cp zig-out/bin/jrip "dist/${NAME}/bin/"
+          cp zig-out/lib/libjrip.a "dist/${NAME}/lib/"
+          cp zig-out/include/jrip.h "dist/${NAME}/include/"
+          cp LICENSE README.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

@@ -180,7 +180,7 @@ kernel void jrip_scan_phase1(
                     const uint64_t base_k = tile_base + uint64_t(k) * 512ul + uint64_t(lane) * 16ul;
                     while (bits != 0u) {
                         uint b = ctz(bits);
-                        if (dst < params.newline_cap) {
+                        if (dst >= sg_nl_base && dst < params.newline_cap) {
                             newline_offsets[dst] = base_k + uint64_t(b);
                             written_here++;
                         } else {
@@ -218,7 +218,7 @@ kernel void jrip_scan_phase1(
                     const uint64_t base_k = tile_base + uint64_t(k) * 512ul + uint64_t(lane) * 16ul;
                     while (bits != 0u) {
                         uint b = ctz(bits);
-                        if (dst < params.match_cap) {
+                        if (dst >= sg_m_base && dst < params.match_cap) {
                             match_offsets[dst] = base_k + uint64_t(b);
                             written_here++;
                         } else {
@@ -308,15 +308,19 @@ kernel void jrip_quote_pass1(
             i += 16ul;
             continue;
         }
-        for (uint b = 0u; b < 16u; ++b) {
-            uchar ch = data[i + b];
-            s0 = step_quote_state(s0, ch);
-            if (!collapsed) {
-                s1 = step_quote_state(s1, ch);
-                s2 = step_quote_state(s2, ch);
-                s3 = step_quote_state(s3, ch);
-                if (s0 == s1 && s1 == s2 && s2 == s3) {
-                    collapsed = true;
+        const uint32_t words[4] = {vec.x, vec.y, vec.z, vec.w};
+        for (uint w = 0u; w < 4u; ++w) {
+            uint32_t word = words[w];
+            for (uint byte_i = 0u; byte_i < 4u; ++byte_i) {
+                uchar ch = uchar((word >> (byte_i * 8u)) & 0xFFu);
+                s0 = step_quote_state(s0, ch);
+                if (!collapsed) {
+                    s1 = step_quote_state(s1, ch);
+                    s2 = step_quote_state(s2, ch);
+                    s3 = step_quote_state(s3, ch);
+                    if (s0 == s1 && s1 == s2 && s2 == s3) {
+                        collapsed = true;
+                    }
                 }
             }
         }
@@ -442,37 +446,41 @@ kernel void jrip_scan_phase2(
                 i += 16ul;
                 continue;
             }
-            for (uint b = 0u; b < 16u; ++b) {
-                const uint64_t pos = i + b;
-                const uchar ch = data[pos];
-                const bool pre_in_q = ((st & 1u) != 0u);
-                if (ch == '\n') {
-                    local_nl++;
-                    st = 0u;
-                    continue;
-                }
-                if (pat_len > 0u && ch == first_b && (pre_in_q == want_inside) && pos + uint64_t(pat_len) <= valid_len) {
-                    bool ok = true;
-                    if (pat_len > 1u) {
-                        if (data[pos + last_off] != last_b) {
-                            ok = false;
-                        } else {
-                            for (uint j = 1u; j + 1u < pat_len; ++j) {
-                                if (data[pos + j] != pattern[j]) {
-                                    ok = false;
-                                    break;
+            const uint32_t words[4] = {vec.x, vec.y, vec.z, vec.w};
+            for (uint w = 0u; w < 4u; ++w) {
+                uint32_t word = words[w];
+                for (uint byte_i = 0u; byte_i < 4u; ++byte_i) {
+                    const uint64_t pos = i + uint64_t(w * 4u + byte_i);
+                    const uchar ch = uchar((word >> (byte_i * 8u)) & 0xFFu);
+                    const bool pre_in_q = ((st & 1u) != 0u);
+                    if (ch == '\n') {
+                        local_nl++;
+                        st = 0u;
+                        continue;
+                    }
+                    if (pat_len > 0u && ch == first_b && (pre_in_q == want_inside) && pos + uint64_t(pat_len) <= valid_len) {
+                        bool ok = true;
+                        if (pat_len > 1u) {
+                            if (data[pos + last_off] != last_b) {
+                                ok = false;
+                            } else {
+                                for (uint j = 1u; j + 1u < pat_len; ++j) {
+                                    if (data[pos + j] != pattern[j]) {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (ok) {
-                        if (local_m < 16u) {
-                            fast_m[local_m] = uint16_t(pos - chunk_base);
+                        if (ok) {
+                            if (local_m < 16u) {
+                                fast_m[local_m] = uint16_t(pos - chunk_base);
+                            }
+                            local_m++;
                         }
-                        local_m++;
                     }
+                    st = step_quote_state(st, ch);
                 }
-                st = step_quote_state(st, ch);
             }
             i += 16ul;
         }
@@ -526,7 +534,7 @@ kernel void jrip_scan_phase2(
             if (local_nl > 0u) {
                 for (uint64_t pos = chunk_base; pos < chunk_end; ++pos) {
                     if (data[pos] == '\n') {
-                        if (dst < params.newline_cap) {
+                        if (dst >= sg_nl_base && dst < params.newline_cap) {
                             newline_offsets[dst] = pos;
                             written_here++;
                         } else {
@@ -558,7 +566,7 @@ kernel void jrip_scan_phase2(
             uint32_t written_here = 0u;
             if (local_m > 0u && local_m <= 16u) {
                 for (uint32_t r = 0u; r < local_m; ++r) {
-                    if (dst < params.match_cap) {
+                    if (dst >= sg_m_base && dst < params.match_cap) {
                         match_offsets[dst] = chunk_base + uint64_t(fast_m[r]);
                         written_here++;
                     } else {
@@ -590,7 +598,7 @@ kernel void jrip_scan_phase2(
                             }
                         }
                         if (ok) {
-                            if (dst < params.match_cap) {
+                            if (dst >= sg_m_base && dst < params.match_cap) {
                                 match_offsets[dst] = pos;
                                 written_here++;
                             } else {
@@ -787,11 +795,11 @@ kernel void jrip_scan_multi_phase1(
         }
     }
 
-    if (local_m > 0u) {
-        for (uint p = 0u; p < pats.num_patterns; ++p) {
-            if (local_counts[p] > 0u) {
-                atomic_fetch_add_explicit(&stats->pattern_counts[p], local_counts[p], memory_order_relaxed);
-            }
+    /* SIMD-group uniform reduction for per-pattern counts (up to 32x fewer atomics). */
+    for (uint p = 0u; p < pats.num_patterns; ++p) {
+        uint32_t sg_p = simd_sum(local_counts[p]);
+        if (sg_p > 0u && simd_is_first()) {
+            atomic_fetch_add_explicit(&stats->pattern_counts[p], sg_p, memory_order_relaxed);
         }
     }
 
@@ -814,7 +822,7 @@ kernel void jrip_scan_multi_phase1(
                     const uint64_t base_k = tile_base + uint64_t(k) * 512ul + uint64_t(lane) * 16ul;
                     while (bits != 0u) {
                         uint b = ctz(bits);
-                        if (dst < params.newline_cap) {
+                        if (dst >= sg_nl_base && dst < params.newline_cap) {
                             newline_offsets[dst] = base_k + uint64_t(b);
                             written_here++;
                         } else {
@@ -847,7 +855,7 @@ kernel void jrip_scan_multi_phase1(
             uint32_t written_here = 0u;
             if (local_m > 0u && local_m <= 16u) {
                 for (uint32_t r = 0u; r < local_m; ++r) {
-                    if (dst < params.match_cap) {
+                    if (dst >= sg_m_base && dst < params.match_cap) {
                         matches[dst].offset = tile_base + uint64_t(fast_rel[r]);
                         matches[dst].pattern_id = uint32_t(fast_pid[r]);
                         matches[dst]._pad = 0u;
@@ -869,7 +877,7 @@ kernel void jrip_scan_multi_phase1(
                             uint p = ctz(pm);
                             pm &= (pm - 1u);
                             if (multi_match_at(data, valid_len, pos, pats, p)) {
-                                if (dst < params.match_cap) {
+                                if (dst >= sg_m_base && dst < params.match_cap) {
                                     matches[dst].offset = pos;
                                     matches[dst].pattern_id = p;
                                     matches[dst]._pad = 0u;

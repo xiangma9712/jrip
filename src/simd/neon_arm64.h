@@ -156,8 +156,12 @@ typedef struct jrip_stage1_result {
     uint32_t truncated;
 } jrip_stage1_result_t;
 
+/** Exported Stage 1 nibble-LUT classifier tables for formal proof correspondence. */
+extern const uint8_t jrip_stage1_lo_cls[16];
+extern const uint8_t jrip_stage1_hi_cls[16];
+
 /**
- * simdjson-compatible Stage 1 structural indexer (ARM64 NEON `vqtbl1q_u8` + `PMULL`).
+ * JSONL Stage 1 structural indexer (ARM64 NEON `vqtbl1q_u8` + `PMULL`).
  * Marks `{ } [ ] : ,`, opening `"`, record-boundary `\n`, and optionally non-string scalar starts.
  */
 void jrip_neon_index_stage1(

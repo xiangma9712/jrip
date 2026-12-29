@@ -4,6 +4,10 @@ const types = @import("types.zig");
 
 const embedded_msl_source = @embedFile("metal/kernels.metal");
 
+/// Maximum input size supported by a single Metal GPU dispatch under 32-bit atomic counters
+/// (4 GiB minus 64 KiB, 16 KiB aligned).
+pub const max_gpu_input_bytes: usize = 0xFFFF_0000;
+
 const MetalResult = extern struct {
     newline_count: u64,
     newlines_written: u64,
@@ -17,8 +21,9 @@ const MetalResult = extern struct {
 const Bridge = if (build_options.enable_metal) struct {
     extern fn jrip_metal_init(msl_source: [*]const u8, msl_len: usize) c_int;
     extern fn jrip_metal_is_available() c_int;
-    extern fn jrip_metal_device_name() [*:0]const u8;
+    extern fn jrip_metal_bridge_device_name() [*:0]const u8;
     extern fn jrip_metal_evict_buffer(data: ?*const anyopaque, mapped_len: usize) void;
+    extern fn jrip_metal_bridge_clear_cache() void;
     extern fn jrip_metal_scan_phase1(
         data: [*]const u8,
         valid_len: usize,
@@ -80,13 +85,19 @@ pub fn isAvailable() bool {
 pub fn deviceName() []const u8 {
     if (comptime !build_options.enable_metal) return "unavailable (not macOS ARM64)";
     _ = init();
-    return std.mem.span(Bridge.jrip_metal_device_name());
+    return std.mem.span(Bridge.jrip_metal_bridge_device_name());
 }
 
-/// Evicts any cached zero-copy `MTLBuffer` referencing `[ptr, ptr + mapped_len)` before `munmap`.
+/// Evicts any cached zero-copy `MTLBuffer` overlapping `[ptr, ptr + mapped_len)` before `munmap`.
 pub fn evictBuffer(ptr: [*]const u8, mapped_len: usize) void {
     if (comptime !build_options.enable_metal) return;
     Bridge.jrip_metal_evict_buffer(@ptrCast(ptr), mapped_len);
+}
+
+/// Evicts all cached zero-copy `MTLBuffer` entries.
+pub fn clearCache() void {
+    if (comptime !build_options.enable_metal) return;
+    Bridge.jrip_metal_bridge_clear_cache();
 }
 
 /// Scans `data` on the Apple Silicon Metal GPU using zero-copy `newBufferWithBytesNoCopy`
@@ -143,7 +154,12 @@ pub fn scan(
             &res,
         );
     if (rc != 0) {
-        return error.MetalDispatchFailed;
+        return switch (rc) {
+            -1 => error.MetalUnavailable,
+            -4 => error.InvalidMetalArgument,
+            -5 => error.MetalInputTooLarge,
+            else => error.MetalDispatchFailed,
+        };
     }
 
     // GPU SIMD-groups append out of thread order; sort offsets on host so output
@@ -221,7 +237,12 @@ pub fn scanMulti(
         &res,
     );
     if (rc != 0) {
-        return error.MetalDispatchFailed;
+        return switch (rc) {
+            -1 => error.MetalUnavailable,
+            -4 => error.InvalidMetalArgument,
+            -5 => error.MetalInputTooLarge,
+            else => error.MetalDispatchFailed,
+        };
     }
 
     for (0..@min(out.pattern_counts.len, np)) |p| {

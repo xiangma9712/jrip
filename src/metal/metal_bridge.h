@@ -19,9 +19,15 @@ typedef struct jrip_metal_result {
 } jrip_metal_result_t;
 
 /**
+ * Maximum input size supported by a single Metal GPU dispatch under 32-bit atomic counters
+ * (4 GiB minus 64 KiB, 16 KiB aligned). Inputs above this size return -5.
+ */
+#define JRIP_METAL_MAX_BYTES ((size_t)0xFFFF0000u)
+
+/**
  * Initialize singleton Metal device, command queue, and compiled compute pipeline
- * from the embedded MSL source string. Safe to call multiple times (idempotent).
- * Returns 0 on success, non-zero if Metal GPU is unavailable or shader failed to compile.
+ * from the embedded MSL source string. Thread-safe and idempotent.
+ * Returns 0 on success, -1 if unavailable/compile failed, -2 on allocation failure.
  */
 int jrip_metal_init(const char *msl_source, size_t msl_len);
 
@@ -29,7 +35,7 @@ int jrip_metal_init(const char *msl_source, size_t msl_len);
 int jrip_metal_is_available(void);
 
 /** Returns the active Apple GPU device name (e.g. "Apple M3 Max"), or "unavailable". */
-const char *jrip_metal_device_name(void);
+const char *jrip_metal_bridge_device_name(void);
 
 /**
  * Dispatch Phase 1 newline + pattern byte-offset scan on Metal GPU.
@@ -37,7 +43,12 @@ const char *jrip_metal_device_name(void);
  * When `data` is vm_page_size (16KB) aligned and `mapped_len` is a non-zero multiple
  * of vm_page_size, uses zero-copy `newBufferWithBytesNoCopy:MTLResourceStorageModeShared`.
  *
- * Returns 0 on success, non-zero on error.
+ * Returns 0 on success:
+ *   -1: Metal unavailable
+ *   -2: Buffer allocation failure
+ *   -3: GPU command buffer error
+ *   -4: Invalid argument or integer overflow
+ *   -5: Input exceeds 32-bit GPU atomic counter limit (JRIP_METAL_MAX_BYTES)
  */
 int jrip_metal_scan_phase1(
     const uint8_t *data,
@@ -103,10 +114,16 @@ int jrip_metal_scan_multi(
 );
 
 /**
- * Evict any cached zero-copy MTLBuffer wrapping `data` before `munmap` to avoid
- * stale GPU mappings or ABA virtual-address reuse bugs.
+ * Evict any cached zero-copy MTLBuffer overlapping `[data, data + mapped_len)` before
+ * `munmap` to avoid stale GPU mappings or ABA virtual-address reuse bugs.
+ * If `mapped_len == 0`, evicts exact base-pointer matches only.
  */
 void jrip_metal_evict_buffer(const void *data, size_t mapped_len);
+
+/**
+ * Evict all cached zero-copy MTLBuffer entries.
+ */
+void jrip_metal_bridge_clear_cache(void);
 
 #ifdef __cplusplus
 }

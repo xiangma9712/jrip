@@ -61,6 +61,93 @@ void jrip_neon_scan_phase1_mt(
     jrip_neon_result_t *out_res
 );
 
+/**
+ * Hand-tuned ARM64 NEON + PMULL (`vmull_p64`) Phase 2 quote-aware scanner.
+ * `quote_mode`: 1 = outside_string, 2 = inside_string.
+ */
+void jrip_neon_scan_phase2(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *pattern,
+    size_t pattern_len,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    uint64_t *out_match_offsets,
+    size_t match_cap,
+    jrip_neon_result_t *out_res
+);
+
+/**
+ * Multi-core P-core ARM64 NEON + PMULL Phase 2 scanner.
+ * Partitions input on `\n` boundaries so every P-core worker starts at exact
+ * state `(in_quote = 0, odd_bs = 0)` — single-pass with zero Pass 1 overhead.
+ */
+void jrip_neon_scan_phase2_mt(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *pattern,
+    size_t pattern_len,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    uint64_t *out_match_offsets,
+    size_t match_cap,
+    jrip_neon_result_t *out_res
+);
+
+typedef struct jrip_multi_match {
+    uint64_t offset;
+    uint32_t pattern_id;
+    uint32_t _pad;
+} jrip_multi_match_t;
+
+/**
+ * Single-pass multi-pattern ARM64 NEON scanner using 4-instruction `vqtbl1q_u8`
+ * nibble-LUT prefilter (up to 32 patterns). Supports Phase 1 (`quote_mode == 0`)
+ * and PMULL Phase 2 (`quote_mode == 1` outside, `2` inside).
+ */
+void jrip_neon_scan_multi(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *const *patterns,
+    const size_t *pattern_lens,
+    uint32_t num_patterns,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    jrip_multi_match_t *out_matches,
+    size_t match_cap,
+    uint64_t *out_pattern_counts,
+    jrip_neon_result_t *out_res
+);
+
+/**
+ * Multi-core P-core ARM64 NEON single-pass multi-pattern scanner.
+ */
+void jrip_neon_scan_multi_mt(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *const *patterns,
+    const size_t *pattern_lens,
+    uint32_t num_patterns,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    jrip_multi_match_t *out_matches,
+    size_t match_cap,
+    uint64_t *out_pattern_counts,
+    jrip_neon_result_t *out_res
+);
+
 #ifdef __cplusplus
 }
 #endif

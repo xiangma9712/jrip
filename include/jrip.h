@@ -15,6 +15,7 @@ typedef enum jrip_engine {
     JRIP_ENGINE_SIMD = 2,
     JRIP_ENGINE_NEON = 3,
     JRIP_ENGINE_METAL = 4,
+    JRIP_ENGINE_NEON_MT = 5,
 } jrip_engine_t;
 
 /** Filter mode for pattern matching with respect to JSON string quote state (Phase 2). */
@@ -31,7 +32,7 @@ typedef struct jrip_scan_options {
     size_t pattern_len;
     uint32_t collect_newlines;   /**< Non-zero to write newline byte offsets into out_newline_offsets */
     uint32_t collect_matches;    /**< Non-zero to write match byte offsets into out_match_offsets */
-    size_t gpu_threshold_bytes;  /**< 0 uses default threshold (4 MiB) when engine == AUTO */
+    size_t gpu_threshold_bytes;  /**< 0 uses default threshold (256 MiB) when engine == AUTO */
 } jrip_scan_options_t;
 
 typedef struct jrip_scan_stats {

@@ -55,6 +55,54 @@ int jrip_metal_scan_phase1(
 );
 
 /**
+ * Dispatch Phase 2 quote-aware scan (Pass 1 -> Prefix Scan -> Pass 2) on Metal GPU
+ * inside a single MTLCommandBuffer (zero CPU-GPU round-trips between passes).
+ * `quote_mode`: 1 = outside_string, 2 = inside_string.
+ */
+int jrip_metal_scan_phase2(
+    const uint8_t *data,
+    size_t valid_len,
+    size_t mapped_len,
+    const uint8_t *pattern,
+    size_t pattern_len,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    uint64_t *out_match_offsets,
+    size_t match_cap,
+    jrip_metal_result_t *out_res
+);
+
+typedef struct jrip_metal_multi_match {
+    uint64_t offset;
+    uint32_t pattern_id;
+    uint32_t _pad;
+} jrip_metal_multi_match_t;
+
+/**
+ * Dispatch single-pass multi-pattern Phase 1 scan (up to 32 patterns) on Metal GPU.
+ * Reuses the persistent 16-slot LRU zero-copy MTLBuffer cache.
+ */
+int jrip_metal_scan_multi(
+    const uint8_t *data,
+    size_t valid_len,
+    size_t mapped_len,
+    const uint8_t *const *patterns,
+    const size_t *pattern_lens,
+    uint32_t num_patterns,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    jrip_metal_multi_match_t *out_matches,
+    size_t match_cap,
+    uint64_t *out_pattern_counts,
+    jrip_metal_result_t *out_res
+);
+
+/**
  * Evict any cached zero-copy MTLBuffer wrapping `data` before `munmap` to avoid
  * stale GPU mappings or ABA virtual-address reuse bugs.
  */

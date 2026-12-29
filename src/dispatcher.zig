@@ -29,11 +29,13 @@ pub fn resolveEngine(len: usize, opts: types.ScanOptions) types.Engine {
     else
         opts.gpu_threshold_bytes;
 
+    // On Apple Silicon M1 Base, P-core PMULL Phase 2 (`neon-mt`) beats GPU Phase 2
+    // across all measured sizes; route Phase 1 >= threshold to Metal GPU.
     if (opts.quote_mode == .any and len >= threshold and metal.isAvailable()) {
         return .metal;
     }
     if (simd.hasHardwareNeon()) {
-        if (opts.quote_mode == .any and len >= 512 * 1024) {
+        if (len >= 512 * 1024) {
             return .neon_mt;
         }
         return .neon;
@@ -57,12 +59,7 @@ pub fn scanBuffer(
         .simd => try simd.scanPortableSimd(allocator, data, opts, out),
         .neon => try simd.scanNeon(allocator, data, opts, out),
         .neon_mt => try simd.scanNeonMt(allocator, data, opts, out),
-        .metal => blk: {
-            if (opts.quote_mode != .any) {
-                break :blk try simd.scanNeon(allocator, data, opts, out);
-            }
-            break :blk try metal.scan(data, mapped_len, opts, out);
-        },
+        .metal => try metal.scan(data, mapped_len, opts, out),
         .auto => unreachable,
     };
 
@@ -141,6 +138,102 @@ pub fn scanFileOwned(
     var mapped = try mmap_mod.MappedFile.open(path, map_opts);
     defer mapped.close();
     return scanBufferOwned(allocator, mapped.data(), mapped.mapped_len, scan_opts);
+}
+
+pub fn scanMulti(
+    data: []const u8,
+    mapped_len: usize,
+    opts: types.MultiScanOptions,
+    out: types.MultiScanOutput,
+) !types.MultiScanStats {
+    const chosen: types.Engine = if (opts.engine != .auto)
+        opts.engine
+    else if (opts.quote_mode == .any and data.len >= (if (opts.gpu_threshold_bytes == 0) types.default_gpu_threshold_bytes else opts.gpu_threshold_bytes) and metal.isAvailable())
+        .metal
+    else if (simd.hasHardwareNeon() and data.len >= 512 * 1024)
+        .neon_mt
+    else if (simd.hasHardwareNeon())
+        .neon
+    else
+        .scalar;
+
+    const t0 = nowNs();
+    var stats = switch (chosen) {
+        .scalar, .simd => scalar.scanMulti(data, opts, out),
+        .neon => simd.scanMultiNeon(data, opts, out),
+        .neon_mt => simd.scanMultiNeonMt(data, opts, out),
+        .metal => if (opts.quote_mode == .any)
+            try metal.scanMulti(data, mapped_len, opts, out)
+        else
+            simd.scanMultiNeonMt(data, opts, out),
+        .auto => unreachable,
+    };
+    const t1 = nowNs();
+    stats.elapsed_ns = if (t1 >= t0) t1 - t0 else 0;
+    return stats;
+}
+
+pub fn scanMultiOwned(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    mapped_len: usize,
+    opts: types.MultiScanOptions,
+) !types.OwnedMultiScanResult {
+    const np = @min(opts.patterns.len, types.max_multi_patterns);
+    var nl_cap: usize = if (opts.collect_newlines) @max(data.len / 256, 1024) else 0;
+    var m_cap: usize = if (opts.collect_matches and np > 0) @max(data.len / 4096, 1024) else 0;
+
+    var nl_buf: []u64 = if (nl_cap > 0) try allocator.alloc(u64, nl_cap) else &.{};
+    errdefer if (nl_buf.len > 0) allocator.free(nl_buf);
+    var m_buf: []types.MultiMatch = if (m_cap > 0) try allocator.alloc(types.MultiMatch, m_cap) else &.{};
+    errdefer if (m_buf.len > 0) allocator.free(m_buf);
+    const counts = try allocator.alloc(u64, np);
+    errdefer allocator.free(counts);
+
+    var stats = try scanMulti(data, mapped_len, opts, .{
+        .newline_offsets = nl_buf,
+        .matches = m_buf,
+        .pattern_counts = counts,
+    });
+
+    if (stats.truncated) {
+        if (opts.collect_newlines and stats.newline_count > nl_cap) {
+            if (nl_buf.len > 0) allocator.free(nl_buf);
+            nl_cap = @intCast(stats.newline_count);
+            nl_buf = try allocator.alloc(u64, nl_cap);
+        }
+        if (opts.collect_matches and stats.match_count > m_cap) {
+            if (m_buf.len > 0) allocator.free(m_buf);
+            m_cap = @intCast(stats.match_count);
+            m_buf = try allocator.alloc(types.MultiMatch, m_cap);
+        }
+        stats = try scanMulti(data, mapped_len, opts, .{
+            .newline_offsets = nl_buf,
+            .matches = m_buf,
+            .pattern_counts = counts,
+        });
+    }
+
+    const final_nl: []u64 = if (opts.collect_newlines and stats.newlines_written > 0)
+        try allocator.realloc(nl_buf, @intCast(stats.newlines_written))
+    else blk: {
+        if (nl_buf.len > 0) allocator.free(nl_buf);
+        break :blk &.{};
+    };
+    const final_m: []types.MultiMatch = if (opts.collect_matches and stats.matches_written > 0)
+        try allocator.realloc(m_buf, @intCast(stats.matches_written))
+    else blk: {
+        if (m_buf.len > 0) allocator.free(m_buf);
+        break :blk &.{};
+    };
+
+    return .{
+        .newline_offsets = final_nl,
+        .matches = final_m,
+        .pattern_counts = counts,
+        .stats = stats,
+        .allocator = allocator,
+    };
 }
 
 test "dispatcher produces identical results across scalar, simd, and auto engines" {

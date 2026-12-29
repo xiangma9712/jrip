@@ -214,3 +214,100 @@ test "scalar Phase 2 distinguishes escaped quotes and inside/outside strings" {
     try std.testing.expectEqual(@as(u64, 2), s_out.match_count);
     try std.testing.expectEqual(@as(u64, 1), s_in.match_count);
 }
+
+/// Sequential multi-pattern oracle supporting Phase 1 (`.any`) and Phase 2 (`.outside_string`/`.inside_string`).
+/// At each byte `i`, checks patterns in ascending ID order `0..patterns.len-1`.
+pub fn scanMulti(
+    data: []const u8,
+    opts: types.MultiScanOptions,
+    out: types.MultiScanOutput,
+) types.MultiScanStats {
+    var stats = types.MultiScanStats{
+        .bytes_scanned = data.len,
+        .engine_used = .scalar,
+    };
+
+    const np = @min(opts.patterns.len, types.max_multi_patterns);
+    for (0..@min(out.pattern_counts.len, np)) |p| {
+        out.pattern_counts[p] = 0;
+    }
+
+    const collect_nl = opts.collect_newlines and out.newline_offsets.len > 0;
+    const collect_m = opts.collect_matches and out.matches.len > 0;
+
+    var in_quote = false;
+    var odd_backslash = false;
+    var nl_count: u64 = 0;
+    var nl_written: u64 = 0;
+    var m_count: u64 = 0;
+    var m_written: u64 = 0;
+    var truncated = false;
+
+    for (data, 0..) |b, i| {
+        const pre_in_quote = in_quote;
+
+        if (b == '\n') {
+            if (collect_nl) {
+                if (nl_written < out.newline_offsets.len) {
+                    out.newline_offsets[@intCast(nl_written)] = @intCast(i);
+                    nl_written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            nl_count += 1;
+            in_quote = false;
+            odd_backslash = false;
+            continue;
+        }
+
+        const want_match = switch (opts.quote_mode) {
+            .any => true,
+            .outside_string => !pre_in_quote,
+            .inside_string => pre_in_quote,
+        };
+        if (want_match) {
+            for (0..np) |p| {
+                const pat = opts.patterns[p];
+                if (pat.len == 0 or pat[0] != b or i + pat.len > data.len) continue;
+                if (pat.len == 1 or (data[i + pat.len - 1] == pat[pat.len - 1] and std.mem.eql(u8, data[i .. i + pat.len], pat))) {
+                    if (collect_m) {
+                        if (m_written < out.matches.len) {
+                            out.matches[@intCast(m_written)] = .{
+                                .offset = @intCast(i),
+                                .pattern_id = @intCast(p),
+                            };
+                            m_written += 1;
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    if (p < out.pattern_counts.len) {
+                        out.pattern_counts[p] += 1;
+                    }
+                    m_count += 1;
+                }
+            }
+        }
+
+        if (opts.quote_mode != .any) {
+            if (b == '\\') {
+                odd_backslash = if (in_quote) !odd_backslash else false;
+            } else if (b == '"') {
+                if (!odd_backslash) {
+                    in_quote = !in_quote;
+                }
+                odd_backslash = false;
+            } else {
+                odd_backslash = false;
+            }
+        }
+    }
+
+    stats.newline_count = nl_count;
+    stats.newlines_written = nl_written;
+    stats.match_count = m_count;
+    stats.matches_written = m_written;
+    stats.truncated = truncated;
+    return stats;
+}

@@ -5,7 +5,15 @@ const std = @import("std");
 /// to be aligned to `vm_page_size` (16384 bytes on Apple Silicon).
 pub const apple_page_size: usize = 16384;
 
-pub const default_gpu_threshold_bytes: usize = 4 * 1024 * 1024; // 4 MiB
+pub const default_gpu_threshold_bytes: usize = 256 * 1024 * 1024; // 256 MiB (M1 Base calibrated crossover)
+
+pub const max_multi_patterns: usize = 32;
+
+pub const MultiMatch = extern struct {
+    offset: u64,
+    pattern_id: u32,
+    _pad: u32 = 0,
+};
 
 pub const Engine = enum(u32) {
     auto = 0,
@@ -108,6 +116,52 @@ pub const OwnedScanResult = struct {
         if (self.match_offsets.len > 0) self.allocator.free(self.match_offsets);
         self.newline_offsets = &.{};
         self.match_offsets = &.{};
+    }
+};
+
+pub const MultiScanOptions = struct {
+    engine: Engine = .auto,
+    quote_mode: QuoteMode = .any,
+    patterns: []const []const u8,
+    collect_newlines: bool = false,
+    collect_matches: bool = true,
+    gpu_threshold_bytes: usize = default_gpu_threshold_bytes,
+    sort_gpu_offsets: bool = true,
+};
+
+pub const MultiScanOutput = struct {
+    newline_offsets: []u64 = &.{},
+    matches: []MultiMatch = &.{},
+    pattern_counts: []u64 = &.{},
+};
+
+pub const MultiScanStats = struct {
+    bytes_scanned: u64 = 0,
+    newline_count: u64 = 0,
+    match_count: u64 = 0,
+    newlines_written: u64 = 0,
+    matches_written: u64 = 0,
+    elapsed_ns: u64 = 0,
+    gpu_kernel_ns: u64 = 0,
+    engine_used: Engine = .scalar,
+    truncated: bool = false,
+    used_zero_copy: bool = false,
+};
+
+pub const OwnedMultiScanResult = struct {
+    newline_offsets: []u64,
+    matches: []MultiMatch,
+    pattern_counts: []u64,
+    stats: MultiScanStats,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *OwnedMultiScanResult) void {
+        if (self.newline_offsets.len > 0) self.allocator.free(self.newline_offsets);
+        if (self.matches.len > 0) self.allocator.free(self.matches);
+        if (self.pattern_counts.len > 0) self.allocator.free(self.pattern_counts);
+        self.newline_offsets = &.{};
+        self.matches = &.{};
+        self.pattern_counts = &.{};
     }
 };
 

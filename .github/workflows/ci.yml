@@ -30,6 +30,8 @@ jobs:
           restore-keys: zig-linux-
       - name: Check formatting
         run: zig fmt --check src tests/mutate.zig build.zig
+      - name: Validate mutation suite targets
+        run: zig build mutate -- --check
       - name: Test (Debug, -Werror)
         run: zig build test -Dwerror=true --summary all
       - name: Test (ReleaseSafe, -Werror)
@@ -58,6 +60,8 @@ jobs:
           restore-keys: zig-macos-
       - name: Check formatting
         run: zig fmt --check src tests/mutate.zig build.zig
+      - name: Validate mutation suite targets
+        run: zig build mutate -- --check
       - name: Compile Metal shader offline (MSL syntax & warnings gate)
         run: xcrun -sdk macosx metal -Wall -c src/metal/kernels.metal -o /tmp/kernels.air && rm -f /tmp/kernels.air
       - name: Test (Debug — includes formal proofs, std.json oracle fuzzing & C11 ABI)

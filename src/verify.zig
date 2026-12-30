@@ -198,58 +198,36 @@ test "Formal Proof 3: exhaustive verification of carry-free SWAR swar_eq_exact a
 
 test "Formal Proof 4: find_escaped_64 single-backslash positions 0..63 and runs 1..66" {
     const gpa = std.testing.allocator;
+    const metal_ok = build_options.enable_metal and metal.isAvailable();
+    const stride: usize = 192; // 3 * 64 == 0 (mod 64), so base + 64 + pos hits every residue 0..63 exactly once.
+    const arena_cap: usize = 64 * stride + 66 * 80;
+    const mapped_len = types.alignUp(arena_cap, types.apple_page_size);
+    var big_arena = try batch.BatchArena.init(gpa, mapped_len);
+    defer big_arena.deinit();
+
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
 
-    // Place a single backslash at every offset mod 64 inside a string followed by a quote.
-    // Fixed line length 72? Use fixed stride 65 (gcd(65, 64) == 1) so pos 0..63 cover all residues mod 64.
+    var seen_mod64: u64 = 0;
     for (0..64) |pos| {
-        var line: [72]u8 = @splat('x');
+        const base = buf.items.len;
+        var line: [stride]u8 = @splat(' ');
         line[0] = '{';
         line[1] = '"';
-        line[pos + 2] = '\\';
-        line[pos + 3] = '"';
-        line[pos + 4] = 'Z';
-        line[pos + 5] = '"';
-        line[pos + 6] = '}';
-        line[pos + 7] = '\n';
-        if (pos + 8 < 65) {
-            // Pad after `}`? Keep JSONL valid by padding before `"` instead:
-            line = @splat('x');
-            line[0] = '{';
-            line[1] = '"';
-            const pad_end = 65 - 8;
-            const bs_idx = pad_end - (pad_end - pos) + 2;
-            _ = bs_idx;
-        }
-        // Simple fixed 65-byte line for exact mod-64 coverage: place trailing spaces after `}` before `\n`
-        var fixed: [65]u8 = @splat(' ');
-        fixed[0] = '{';
-        fixed[1] = '"';
-        for (2..pos + 2) |k| fixed[k] = 'x';
-        if (pos + 6 < 64) {
-            fixed[pos + 2] = '\\';
-            fixed[pos + 3] = '"';
-            fixed[pos + 4] = 'Z';
-            fixed[pos + 5] = '"';
-            fixed[pos + 6] = '}';
-            fixed[64] = '\n';
-            try buf.appendSlice(gpa, &fixed);
-        } else {
-            // For pos >= 58, still cover exact offset mod 64 using fixed 129-byte stride (gcd(129, 64) == 1)
-            var wide: [129]u8 = @splat(' ');
-            wide[0] = '{';
-            wide[1] = '"';
-            for (2..pos + 2) |k| wide[k] = 'x';
-            wide[pos + 2] = '\\';
-            wide[pos + 3] = '"';
-            wide[pos + 4] = 'Z';
-            wide[pos + 5] = '"';
-            wide[pos + 6] = '}';
-            wide[128] = '\n';
-            try buf.appendSlice(gpa, &wide);
-        }
+        for (2..64 + pos) |k| line[k] = 'x';
+        const bs_rel = 64 + pos;
+        line[bs_rel] = '\\';
+        line[bs_rel + 1] = '"';
+        line[bs_rel + 2] = 'Z';
+        line[bs_rel + 3] = '"';
+        line[bs_rel + 4] = '}';
+        line[stride - 1] = '\n';
+        seen_mod64 |= @as(u64, 1) << @intCast((base + bs_rel) % 64);
+        try buf.appendSlice(gpa, &line);
     }
+    // Proves every single even and odd mod-64 residue {0..63} was populated.
+    try std.testing.expectEqual(~@as(u64, 0), seen_mod64);
+
     // Consecutive runs 1..66 straddling 64B chunk boundaries
     for (1..67) |run_len| {
         try buf.appendSlice(gpa, "{\"a\":\"");
@@ -257,8 +235,16 @@ test "Formal Proof 4: find_escaped_64 single-backslash positions 0..63 and runs 
         try buf.appendSlice(gpa, "\"Z\",\"b\":\"Z\"}\n");
     }
 
-    const data = buf.items;
-    const m_cap = data.len + 16;
+    const data_len = buf.items.len;
+    @memcpy(big_arena.buf[0..data_len], buf.items);
+    const data = big_arena.buf[0..data_len];
+
+    const nl_cap = data_len + 16;
+    const nl_ref = try gpa.alloc(u64, nl_cap);
+    defer gpa.free(nl_ref);
+    const nl_got = try gpa.alloc(u64, nl_cap);
+    defer gpa.free(nl_got);
+    const m_cap = data_len + 16;
     const m_ref = try gpa.alloc(u64, m_cap);
     defer gpa.free(m_ref);
     const m_got = try gpa.alloc(u64, m_cap);
@@ -268,17 +254,30 @@ test "Formal Proof 4: find_escaped_64 single-backslash positions 0..63 and runs 
         const opts = types.ScanOptions{
             .quote_mode = qm,
             .pattern = "Z",
-            .collect_newlines = false,
+            .collect_newlines = true,
             .collect_matches = true,
+            .sort_gpu_offsets = true,
         };
-        const ref = scalar.scan(data, opts, .{ .match_offsets = m_ref });
-        const got = try simd.scanNeon(gpa, data, opts, .{ .match_offsets = m_got });
+        const ref = scalar.scan(data, opts, .{ .newline_offsets = nl_ref, .match_offsets = m_ref });
+        const got = try simd.scanNeon(gpa, data, opts, .{ .newline_offsets = nl_got, .match_offsets = m_got });
+        try std.testing.expectEqual(ref.newline_count, got.newline_count);
         try std.testing.expectEqual(ref.match_count, got.match_count);
-        try std.testing.expectEqualSlices(
-            u64,
-            m_ref[0..@intCast(ref.matches_written)],
-            m_got[0..@intCast(got.matches_written)],
-        );
+        try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(got.newlines_written)]);
+        try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(got.matches_written)]);
+
+        const mt = try simd.scanNeonMt(gpa, data, opts, .{ .newline_offsets = nl_got, .match_offsets = m_got });
+        try std.testing.expectEqual(ref.newline_count, mt.newline_count);
+        try std.testing.expectEqual(ref.match_count, mt.match_count);
+        try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(mt.newlines_written)]);
+        try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(mt.matches_written)]);
+
+        if (metal_ok) {
+            const gpu = try metal.scan(data, mapped_len, opts, .{ .newline_offsets = nl_got, .match_offsets = m_got });
+            try std.testing.expectEqual(ref.newline_count, gpu.newline_count);
+            try std.testing.expectEqual(ref.match_count, gpu.match_count);
+            try std.testing.expectEqualSlices(u64, nl_ref[0..@intCast(ref.newlines_written)], nl_got[0..@intCast(gpu.newlines_written)]);
+            try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(gpu.matches_written)]);
+        }
     }
 }
 
@@ -630,6 +629,87 @@ test "Differential Fuzzing: >512 KiB neon-mt and >1.1 MiB Metal multi-chunk & mu
                 try std.testing.expectEqualSlices(u64, adv_m_ref[0..@intCast(ref.matches_written)], adv_m_got[0..@intCast(gpu.matches_written)]);
             }
         }
+
+        // Multi-pattern adversarial fuzzing across MT NEON (all quote modes) and Metal (Phase 1)
+        const adv_pats = [_][]const u8{ "sk-proj-", "ab", "\\", "\"", "\n" };
+        const adv_mm_ref = try gpa.alloc(types.MultiMatch, big_len / 2 + 16);
+        defer gpa.free(adv_mm_ref);
+        const adv_mm_got = try gpa.alloc(types.MultiMatch, big_len / 2 + 16);
+        defer gpa.free(adv_mm_got);
+        var c_ref: [adv_pats.len]u64 = undefined;
+        var c_got: [adv_pats.len]u64 = undefined;
+        for ([_]types.QuoteMode{ .any, .outside_string, .inside_string }) |qm| {
+            const mopts = types.MultiScanOptions{
+                .quote_mode = qm,
+                .patterns = &adv_pats,
+                .collect_newlines = true,
+                .collect_matches = true,
+                .sort_gpu_offsets = true,
+            };
+            const ref = scalar.scanMulti(adv_data, mopts, .{ .newline_offsets = adv_nl_ref, .matches = adv_mm_ref, .pattern_counts = &c_ref });
+            const mt = simd.scanMultiNeonMt(adv_data, mopts, .{ .newline_offsets = adv_nl_got, .matches = adv_mm_got, .pattern_counts = &c_got });
+            try std.testing.expectEqual(ref.newline_count, mt.newline_count);
+            try std.testing.expectEqual(ref.match_count, mt.match_count);
+            try std.testing.expectEqualSlices(u64, &c_ref, &c_got);
+            try std.testing.expectEqualSlices(u64, adv_nl_ref[0..@intCast(ref.newlines_written)], adv_nl_got[0..@intCast(mt.newlines_written)]);
+            try std.testing.expectEqualSlices(types.MultiMatch, adv_mm_ref[0..@intCast(ref.matches_written)], adv_mm_got[0..@intCast(mt.matches_written)]);
+
+            if (metal_ok and qm == .any) {
+                const gpu = try metal.scanMulti(adv_data, mapped_len, mopts, .{ .newline_offsets = adv_nl_got, .matches = adv_mm_got, .pattern_counts = &c_got });
+                try std.testing.expectEqual(ref.newline_count, gpu.newline_count);
+                try std.testing.expectEqual(ref.match_count, gpu.match_count);
+                try std.testing.expectEqualSlices(u64, &c_ref, &c_got);
+                try std.testing.expectEqualSlices(u64, adv_nl_ref[0..@intCast(ref.newlines_written)], adv_nl_got[0..@intCast(gpu.newlines_written)]);
+                try std.testing.expectEqualSlices(types.MultiMatch, adv_mm_ref[0..@intCast(ref.matches_written)], adv_mm_got[0..@intCast(gpu.matches_written)]);
+            }
+        }
+
+        // Stage 1 adversarial fuzzing across MT NEON (include_scalars false/true)
+        const adv_s_ref = try gpa.alloc(u64, big_len + 16);
+        defer gpa.free(adv_s_ref);
+        const adv_s_got = try gpa.alloc(u64, big_len + 16);
+        defer gpa.free(adv_s_got);
+        for ([_]bool{ false, true }) |inc_sc| {
+            const sopts = types.Stage1Options{ .include_scalars = inc_sc, .collect_offsets = true };
+            const sref = scalar.indexStage1(adv_data, sopts, .{ .structural_offsets = adv_s_ref, .newline_offsets = adv_nl_ref });
+            const smt = simd.indexStage1NeonMt(adv_data, sopts, .{ .structural_offsets = adv_s_got, .newline_offsets = adv_nl_got });
+            try std.testing.expectEqual(sref.newline_count, smt.newline_count);
+            try std.testing.expectEqual(sref.structural_count, smt.structural_count);
+            try std.testing.expect(!smt.truncated);
+            try std.testing.expectEqualSlices(u64, adv_s_ref[0..@intCast(sref.structurals_written)], adv_s_got[0..@intCast(smt.structurals_written)]);
+            try std.testing.expectEqualSlices(u64, adv_nl_ref[0..@intCast(sref.newlines_written)], adv_nl_got[0..@intCast(smt.newlines_written)]);
+        }
+
+        // Explicit truncated-cap differential tests (cap = 0, 1, 16) across MT NEON and Metal
+        for ([_]usize{ 0, 1, 16 }) |cap| {
+            const opts_tr = types.ScanOptions{
+                .quote_mode = .any,
+                .pattern = "a",
+                .collect_newlines = cap > 0,
+                .collect_matches = cap > 0,
+                .sort_gpu_offsets = true,
+            };
+            const ref_tr = scalar.scan(adv_data, opts_tr, .{ .newline_offsets = adv_nl_ref[0..cap], .match_offsets = adv_m_ref[0..cap] });
+            const mt_tr = try simd.scanNeonMt(gpa, adv_data, opts_tr, .{ .newline_offsets = adv_nl_got[0..cap], .match_offsets = adv_m_got[0..cap] });
+            try std.testing.expectEqual(ref_tr.newline_count, mt_tr.newline_count);
+            try std.testing.expectEqual(ref_tr.match_count, mt_tr.match_count);
+            try std.testing.expectEqual(ref_tr.newlines_written, mt_tr.newlines_written);
+            try std.testing.expectEqual(ref_tr.matches_written, mt_tr.matches_written);
+            try std.testing.expectEqual(ref_tr.truncated, mt_tr.truncated);
+            if (cap > 0) {
+                try std.testing.expectEqualSlices(u64, adv_nl_ref[0..cap], adv_nl_got[0..cap]);
+                try std.testing.expectEqualSlices(u64, adv_m_ref[0..cap], adv_m_got[0..cap]);
+            }
+
+            if (metal_ok and cap > 0) {
+                const gpu_tr = try metal.scan(adv_data, mapped_len, opts_tr, .{ .newline_offsets = adv_nl_got[0..cap], .match_offsets = adv_m_got[0..cap] });
+                try std.testing.expectEqual(ref_tr.newline_count, gpu_tr.newline_count);
+                try std.testing.expectEqual(ref_tr.match_count, gpu_tr.match_count);
+                try std.testing.expectEqual(@as(u64, cap), gpu_tr.newlines_written);
+                try std.testing.expectEqual(@as(u64, cap), gpu_tr.matches_written);
+                try std.testing.expect(gpu_tr.truncated);
+            }
+        }
     }
 }
 
@@ -669,96 +749,131 @@ test "std.json Oracle Differential Fuzzing: StructuralCursor matches std.json on
         if (include_null) {
             try corpus.print(
                 gpa,
-                "{{\"meta\":{{\"inner\":{{\"x\":{d}}},\"id\":\"{s}\",\"n\":{d}}},\"id\":\"{s}\",\"s\":\"{s}\",\"b\":{s},\"opt\":null,\"arr\":[1,\"{s}\",true]}}\n",
-                .{ i, nested_id, n_val, top_id, s_val, if (b_val) "true" else "false", s_val },
+                "{{\"meta\":{{\"inner\":{{\"x\":{d}}},\"id\":\"{s}\",\"n\":{d}}},\"id\":\"{s}\",\"s\":\"{s}\",\"f\":-0.0,\"e\":3.14159e-5,\"b\":{s},\"opt\":null,\"empty_obj\":{{}},\"empty_arr\":[],\"\\u0074ag\":\"ek{d}\",\"arr\":[1,\"{s}\",true]}}{s}",
+                .{ i, nested_id, n_val, top_id, s_val, if (b_val) "true" else "false", i, s_val, if (i % 5 == 0) "\r\n" else "\n" },
             );
         } else {
             try corpus.print(
                 gpa,
-                "{{\"meta\":{{\"inner\":{{\"x\":{d}}},\"id\":\"{s}\",\"n\":{d}}},\"id\":\"{s}\",\"s\":\"{s}\",\"b\":{s},\"arr\":[1,\"{s}\",false]}}\n",
-                .{ i, nested_id, n_val, top_id, s_val, if (b_val) "true" else "false", s_val },
+                "{{\"meta\":{{\"inner\":{{\"x\":{d}}},\"id\":\"{s}\",\"n\":{d}}},\"id\":\"{s}\",\"s\":\"{s}\",\"f\":1.5,\"e\":1e10,\"b\":{s},\"empty_obj\":{{}},\"empty_arr\":[],\"\\u0074ag\":\"ek{d}\",\"arr\":[1,\"{s}\",false]}}{s}",
+                .{ i, nested_id, n_val, top_id, s_val, if (b_val) "true" else "false", i, s_val, if (i % 5 == 0) "\r\n" else "\n" },
             );
         }
     }
 
-    const data = corpus.items;
-    for ([_]bool{ true, false }) |inc_sc| {
-        var idx = try dispatcher.indexStage1Owned(gpa, data, .{
-            .engine = .neon,
-            .include_scalars = inc_sc,
-            .collect_offsets = true,
-        });
-        defer idx.deinit();
+    // Build a >512 KiB copy to also verify StructuralCursor over `.neon_mt`.
+    var big_corpus: std.ArrayList(u8) = .empty;
+    defer big_corpus.deinit(gpa);
+    while (big_corpus.items.len < 600 * 1024) {
+        try big_corpus.appendSlice(gpa, corpus.items);
+    }
 
-        var cur = structural.StructuralCursor.init(data, idx.structural_offsets);
-        var line_it = std.mem.splitScalar(u8, data, '\n');
-        var checked: usize = 0;
+    const cases = [_]struct { data: []const u8, engine: types.Engine, expected_recs: usize }{
+        .{ .data = corpus.items, .engine = .scalar, .expected_recs = 220 },
+        .{ .data = corpus.items, .engine = .neon, .expected_recs = 220 },
+        .{ .data = big_corpus.items, .engine = .neon_mt, .expected_recs = (big_corpus.items.len / corpus.items.len) * 220 },
+    };
 
-        while (line_it.next()) |line| {
-            if (line.len == 0) continue;
-            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
-            defer parsed.deinit();
-            const obj = parsed.value.object;
-            const rec = cur.nextLine().?;
+    for (cases) |tc| {
+        for ([_]bool{ true, false }) |inc_sc| {
+            var idx = try dispatcher.indexStage1Owned(gpa, tc.data, .{
+                .engine = tc.engine,
+                .include_scalars = inc_sc,
+                .collect_offsets = true,
+            });
+            defer idx.deinit();
 
-            // Top-level "id" must match std.json (never shadowed by meta.id)
-            const id_val = rec.findValue("id").?;
-            try std.testing.expectEqual(structural.ValueKind.string, id_val.kind);
-            const id_dec = try structural.unescapeString(gpa, id_val.raw);
-            defer gpa.free(id_dec);
-            try std.testing.expectEqualStrings(obj.get("id").?.string, id_dec);
+            var cur = structural.StructuralCursor.init(tc.data, idx.structural_offsets);
+            var line_it = std.mem.splitScalar(u8, tc.data, '\n');
+            var checked: usize = 0;
 
-            // Nested "meta.n" must match integer value and kind (proves multi-level brace depth)
-            const meta_obj = rec.findObject("meta").?;
-            const meta_inner_x = meta_obj.findObject("inner").?.findValue("x").?;
-            try std.testing.expectEqual(structural.ValueKind.number, meta_inner_x.kind);
-            try std.testing.expectEqual(obj.get("meta").?.object.get("inner").?.object.get("x").?.integer, try std.fmt.parseInt(i64, meta_inner_x.raw, 10));
-            const meta_n = meta_obj.findValue("n").?;
-            try std.testing.expectEqual(structural.ValueKind.number, meta_n.kind);
-            const parsed_n = try std.fmt.parseInt(i64, meta_n.raw, 10);
-            try std.testing.expectEqual(obj.get("meta").?.object.get("n").?.integer, parsed_n);
+            while (line_it.next()) |raw_line| {
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                if (line.len == 0) continue;
+                const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+                defer parsed.deinit();
+                const obj = parsed.value.object;
+                const rec = cur.nextLine().?;
 
-            // Stringified scalars must stay .string and unescape identically to std.json
-            const s_val = rec.findValue("s").?;
-            try std.testing.expectEqual(structural.ValueKind.string, s_val.kind);
-            const s_dec = try structural.unescapeString(gpa, s_val.raw);
-            defer gpa.free(s_dec);
-            try std.testing.expectEqualStrings(obj.get("s").?.string, s_dec);
+                // Top-level "id" must match std.json (never shadowed by meta.id)
+                const id_val = rec.findValue("id").?;
+                try std.testing.expectEqual(structural.ValueKind.string, id_val.kind);
+                const id_dec = try structural.unescapeString(gpa, id_val.raw);
+                defer gpa.free(id_dec);
+                try std.testing.expectEqualStrings(obj.get("id").?.string, id_dec);
 
-            // Boolean kind and value
-            const b_val = rec.findValue("b").?;
-            try std.testing.expectEqual(structural.ValueKind.bool, b_val.kind);
-            try std.testing.expectEqual(obj.get("b").?.bool, std.mem.eql(u8, b_val.raw, "true"));
+                // Nested "meta.id", "meta.inner.x", and "meta.n" must match std.json
+                const meta_obj = rec.findObject("meta").?;
+                const meta_id = meta_obj.findValue("id").?;
+                try std.testing.expectEqual(structural.ValueKind.string, meta_id.kind);
+                const meta_id_dec = try structural.unescapeString(gpa, meta_id.raw);
+                defer gpa.free(meta_id_dec);
+                try std.testing.expectEqualStrings(obj.get("meta").?.object.get("id").?.string, meta_id_dec);
+                const meta_inner_x = meta_obj.findObject("inner").?.findValue("x").?;
+                try std.testing.expectEqual(structural.ValueKind.number, meta_inner_x.kind);
+                try std.testing.expectEqual(obj.get("meta").?.object.get("inner").?.object.get("x").?.integer, try std.fmt.parseInt(i64, meta_inner_x.raw, 10));
+                const meta_n = meta_obj.findValue("n").?;
+                try std.testing.expectEqual(structural.ValueKind.number, meta_n.kind);
+                const parsed_n = try std.fmt.parseInt(i64, meta_n.raw, 10);
+                try std.testing.expectEqual(obj.get("meta").?.object.get("n").?.integer, parsed_n);
 
-            // Null kind
-            if (obj.get("opt")) |_| {
-                const o_val = rec.findValue("opt").?;
-                try std.testing.expectEqual(structural.ValueKind.null, o_val.kind);
-                try std.testing.expectEqualStrings("null", o_val.raw);
-            } else {
-                try std.testing.expect(rec.findValue("opt") == null);
+                // Escaped key `\u0074ag` -> `"tag"`
+                const tag_val = rec.findValue("tag").?;
+                try std.testing.expectEqual(structural.ValueKind.string, tag_val.kind);
+                try std.testing.expectEqualStrings(obj.get("tag").?.string, tag_val.raw);
+
+                // Floats, exponents, empty containers
+                const f_val = rec.findValue("f").?;
+                try std.testing.expectEqual(structural.ValueKind.number, f_val.kind);
+                try std.testing.expect(structural.isValidJsonNumber(f_val.raw));
+                const e_val = rec.findValue("e").?;
+                try std.testing.expectEqual(structural.ValueKind.number, e_val.kind);
+                try std.testing.expect(structural.isValidJsonNumber(e_val.raw));
+                try std.testing.expectEqualStrings("{}", rec.findValue("empty_obj").?.raw);
+                try std.testing.expectEqualStrings("[]", rec.findValue("empty_arr").?.raw);
+
+                // Stringified scalars must stay .string and unescape identically to std.json
+                const s_val = rec.findValue("s").?;
+                try std.testing.expectEqual(structural.ValueKind.string, s_val.kind);
+                const s_dec = try structural.unescapeString(gpa, s_val.raw);
+                defer gpa.free(s_dec);
+                try std.testing.expectEqualStrings(obj.get("s").?.string, s_dec);
+
+                // Boolean kind and value
+                const b_val = rec.findValue("b").?;
+                try std.testing.expectEqual(structural.ValueKind.bool, b_val.kind);
+                try std.testing.expectEqual(obj.get("b").?.bool, std.mem.eql(u8, b_val.raw, "true"));
+
+                // Null kind
+                if (obj.get("opt")) |_| {
+                    const o_val = rec.findValue("opt").?;
+                    try std.testing.expectEqual(structural.ValueKind.null, o_val.kind);
+                    try std.testing.expectEqualStrings("null", o_val.raw);
+                } else {
+                    try std.testing.expect(rec.findValue("opt") == null);
+                }
+
+                // Array iteration parity with std.json
+                var arr = rec.findArray("arr").?;
+                const jarr = obj.get("arr").?.array.items;
+                const e0 = arr.nextValue().?;
+                try std.testing.expectEqual(structural.ValueKind.number, e0.kind);
+                try std.testing.expectEqual(jarr[0].integer, try std.fmt.parseInt(i64, e0.raw, 10));
+                const e1 = arr.nextValue().?;
+                try std.testing.expectEqual(structural.ValueKind.string, e1.kind);
+                const e1_dec = try structural.unescapeString(gpa, e1.raw);
+                defer gpa.free(e1_dec);
+                try std.testing.expectEqualStrings(jarr[1].string, e1_dec);
+                const e2 = arr.nextValue().?;
+                try std.testing.expectEqual(structural.ValueKind.bool, e2.kind);
+                try std.testing.expectEqual(jarr[2].bool, std.mem.eql(u8, e2.raw, "true"));
+                try std.testing.expect(arr.nextValue() == null);
+
+                checked += 1;
             }
-
-            // Array iteration parity with std.json
-            var arr = rec.findArray("arr").?;
-            const jarr = obj.get("arr").?.array.items;
-            const e0 = arr.nextValue().?;
-            try std.testing.expectEqual(structural.ValueKind.number, e0.kind);
-            try std.testing.expectEqual(jarr[0].integer, try std.fmt.parseInt(i64, e0.raw, 10));
-            const e1 = arr.nextValue().?;
-            try std.testing.expectEqual(structural.ValueKind.string, e1.kind);
-            const e1_dec = try structural.unescapeString(gpa, e1.raw);
-            defer gpa.free(e1_dec);
-            try std.testing.expectEqualStrings(jarr[1].string, e1_dec);
-            const e2 = arr.nextValue().?;
-            try std.testing.expectEqual(structural.ValueKind.bool, e2.kind);
-            try std.testing.expectEqual(jarr[2].bool, std.mem.eql(u8, e2.raw, "true"));
-            try std.testing.expect(arr.nextValue() == null);
-
-            checked += 1;
+            try std.testing.expectEqual(tc.expected_recs, checked);
+            try std.testing.expect(cur.nextLine() == null);
         }
-        try std.testing.expectEqual(@as(usize, 220), checked);
-        try std.testing.expect(cur.nextLine() == null);
     }
 }
 

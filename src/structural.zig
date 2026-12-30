@@ -20,11 +20,56 @@ fn classifyScalar(raw: []const u8) ValueKind {
     return .number;
 }
 
+/// Strict RFC 8259 JSON number validation (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+pub fn isValidJsonNumber(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var i: usize = 0;
+    if (raw[i] == '-') {
+        i += 1;
+        if (i >= raw.len) return false;
+    }
+    if (raw[i] == '0') {
+        i += 1;
+    } else if (raw[i] >= '1' and raw[i] <= '9') {
+        i += 1;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+    } else {
+        return false;
+    }
+    if (i < raw.len and raw[i] == '.') {
+        i += 1;
+        if (i >= raw.len or raw[i] < '0' or raw[i] > '9') return false;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+    }
+    if (i < raw.len and (raw[i] == 'e' or raw[i] == 'E')) {
+        i += 1;
+        if (i < raw.len and (raw[i] == '+' or raw[i] == '-')) i += 1;
+        if (i >= raw.len or raw[i] < '0' or raw[i] > '9') return false;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+    }
+    return i == raw.len;
+}
+
+fn parseHex4(s: []const u8) !u16 {
+    if (s.len != 4) return error.InvalidEscape;
+    var val: u16 = 0;
+    for (s) |c| {
+        const d: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return error.InvalidEscape,
+        };
+        val = (val << 4) | d;
+    }
+    return val;
+}
+
 /// Decodes a `\uXXXX` (and optional UTF-16 surrogate pair `\uYYYY`) starting at `raw[i]`
 /// where `raw[i] == 'u'`. Updates `i` to the index of the last consumed byte.
 fn decodeUnicodeEscape(raw: []const u8, i: *usize, utf8_buf: *[4]u8) !usize {
     if (i.* + 4 >= raw.len) return error.InvalidEscape;
-    const hi = std.fmt.parseInt(u16, raw[i.* + 1 .. i.* + 5], 16) catch return error.InvalidEscape;
+    const hi = try parseHex4(raw[i.* + 1 .. i.* + 5]);
     i.* += 4;
     var cp: u21 = hi;
     if (hi >= 0xD800 and hi <= 0xDBFF) {
@@ -32,7 +77,7 @@ fn decodeUnicodeEscape(raw: []const u8, i: *usize, utf8_buf: *[4]u8) !usize {
         if (i.* + 6 >= raw.len or raw[i.* + 1] != '\\' or raw[i.* + 2] != 'u') {
             return error.InvalidEscape;
         }
-        const lo = std.fmt.parseInt(u16, raw[i.* + 3 .. i.* + 7], 16) catch return error.InvalidEscape;
+        const lo = try parseHex4(raw[i.* + 3 .. i.* + 7]);
         if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidEscape;
         i.* += 6;
         cp = 0x10000 + ((@as(u21, hi - 0xD800) << 10) | @as(u21, lo - 0xDC00));
@@ -165,6 +210,7 @@ fn readScalarAtBounded(data: []const u8, off: usize, line_end: usize) []const u8
 }
 
 /// Finds the token index of the matching closing `}` or `]` for the container token at `open_idx`.
+/// Verifies container kind (`{` matches `}`, `[` matches `]`) so malformed inputs like `[1}` return null.
 fn findMatchingClose(data: []const u8, tokens: []const u64, open_idx: usize, line_end: usize) ?usize {
     if (open_idx >= tokens.len) return null;
     const open_off: usize = @intCast(tokens[open_idx]);
@@ -172,6 +218,7 @@ fn findMatchingClose(data: []const u8, tokens: []const u64, open_idx: usize, lin
     const open_b = data[open_off];
     if (open_b != '{' and open_b != '[') return null;
 
+    var stack: [256]u8 = undefined;
     var depth: usize = 0;
     var i = open_idx;
     while (i < tokens.len) : (i += 1) {
@@ -179,9 +226,11 @@ fn findMatchingClose(data: []const u8, tokens: []const u64, open_idx: usize, lin
         if (off >= line_end) break;
         const b = data[off];
         if (b == '{' or b == '[') {
+            if (depth >= stack.len) return null;
+            stack[depth] = if (b == '{') '}' else ']';
             depth += 1;
         } else if (b == '}' or b == ']') {
-            if (depth == 0) return null;
+            if (depth == 0 or stack[depth - 1] != b) return null;
             depth -= 1;
             if (depth == 0) return i;
         }
@@ -589,5 +638,41 @@ test "StructuralCursor respects nesting depth, ValueKind, UTF-16 surrogates, arr
             .line_end = bad.len,
         };
         try std.testing.expect(raw_rec.findField("k") == null);
+    }
+
+    // 5. Mismatched brackets (`[1}`, `{1]`), strict RFC 8259 \uXXXX hex, wrong-type views, and isValidJsonNumber
+    {
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\u+041"));
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\u00_1"));
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\u004"));
+        try std.testing.expect(isValidJsonNumber("0"));
+        try std.testing.expect(isValidJsonNumber("-0.0"));
+        try std.testing.expect(isValidJsonNumber("3.14159e-10"));
+        try std.testing.expect(isValidJsonNumber("42E+3"));
+        try std.testing.expect(!isValidJsonNumber(""));
+        try std.testing.expect(!isValidJsonNumber("01"));
+        try std.testing.expect(!isValidJsonNumber("-"));
+        try std.testing.expect(!isValidJsonNumber("1."));
+        try std.testing.expect(!isValidJsonNumber("tru"));
+        try std.testing.expect(!isValidJsonNumber("1e"));
+
+        const mismatched = "{\"a\":[1}\n{\"b\":{1]}\n{\"obj\":{},\"arr\":[]}\n";
+        var idx = try dispatcher.indexStage1Owned(gpa, mismatched, .{
+            .engine = .neon,
+            .include_scalars = true,
+            .collect_offsets = true,
+        });
+        defer idx.deinit();
+
+        var cur = StructuralCursor.init(mismatched, idx.structural_offsets);
+        const r1 = cur.nextLine().?;
+        try std.testing.expect(r1.findValue("a") == null);
+        const r2 = cur.nextLine().?;
+        try std.testing.expect(r2.findValue("b") == null);
+        const r3 = cur.nextLine().?;
+        try std.testing.expect(r3.findObject("arr") == null);
+        try std.testing.expect(r3.findArray("obj") == null);
+        try std.testing.expectEqualStrings("{}", r3.findValue("obj").?.raw);
+        try std.testing.expectEqualStrings("[]", r3.findValue("arr").?.raw);
     }
 }

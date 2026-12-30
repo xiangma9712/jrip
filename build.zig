@@ -202,26 +202,42 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_c_test.step);
 
     // Native C/ObjC sanitizer verification using system `cc` (handles Xcode ASan/UBSan/TSan runtimes cleanly).
+    // Uses a Zig-only static library (no bundled C/ObjC objects) to avoid archive-shadowing fragility.
     const sanitize_step = b.step("sanitize", "Run ASan+UBSan and TSan on C/ObjC kernels and C11 ABI test");
-    inline for (.{
-        .{ .name = "asan_ubsan", .flag = "-fsanitize=address,undefined" },
-        .{ .name = "tsan", .flag = "-fsanitize=thread" },
-    }) |san| {
-        const link_cmd = b.addSystemCommand(&.{
-            "cc",
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-Wall",
-            "-Wextra",
+    if (!target.query.isNative()) {
+        const fail_cmd = b.addSystemCommand(&.{ "sh", "-c", "echo 'error: zig build sanitize requires a native host target' >&2; exit 1" });
+        sanitize_step.dependOn(&fail_cmd.step);
+    } else {
+        const jrip_san_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
         });
-        if (werror) link_cmd.addArg("-Werror");
-        link_cmd.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
-        link_cmd.addDirectoryArg(b.path("include"));
-        link_cmd.addFileArg(b.path("tests/c_abi_test.c"));
+        jrip_san_mod.addImport("build_options", build_options_mod);
+        jrip_san_mod.addIncludePath(b.path("src/simd"));
+        jrip_san_mod.addIncludePath(b.path("src/metal"));
 
-        if (enable_neon) {
-            const neon_cc = b.addSystemCommand(&.{
+        const lib_san_zig = b.addLibrary(.{
+            .linkage = .static,
+            .name = "jrip_san_zig",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/c_abi.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "jrip", .module = jrip_san_mod },
+                    .{ .name = "build_options", .module = build_options_mod },
+                },
+            }),
+        });
+
+        inline for (.{
+            .{ .name = "asan_ubsan", .flag = "-fsanitize=address,undefined" },
+            .{ .name = "tsan", .flag = "-fsanitize=thread" },
+        }) |san| {
+            const link_cmd = b.addSystemCommand(&.{
                 "cc",
                 "-std=c11",
                 "-O1",
@@ -229,60 +245,79 @@ pub fn build(b: *std.Build) void {
                 "-Wall",
                 "-Wextra",
             });
-            if (werror) neon_cc.addArg("-Werror");
-            neon_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
-            neon_cc.addDirectoryArg(b.path("src/simd"));
-            neon_cc.addArg("-c");
-            neon_cc.addFileArg(b.path("src/simd/neon_arm64.c"));
-            neon_cc.addArg("-o");
-            const neon_obj = neon_cc.addOutputFileArg("neon_" ++ san.name ++ ".o");
-            link_cmd.addFileArg(neon_obj);
-        }
+            if (werror) link_cmd.addArg("-Werror");
+            if (!is_darwin) link_cmd.addArg("-pthread");
+            link_cmd.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+            link_cmd.addDirectoryArg(b.path("include"));
+            link_cmd.addFileArg(b.path("tests/c_abi_test.c"));
 
-        if (enable_metal) {
-            const metal_cc = b.addSystemCommand(&.{
-                "cc",
-                "-fobjc-arc",
-                "-O1",
-                "-g",
-                "-Wall",
-                "-Wextra",
-            });
-            if (werror) metal_cc.addArg("-Werror");
-            metal_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
-            metal_cc.addDirectoryArg(b.path("src/metal"));
-            metal_cc.addArg("-c");
-            metal_cc.addFileArg(b.path("src/metal/metal_bridge.m"));
-            metal_cc.addArg("-o");
-            const metal_obj = metal_cc.addOutputFileArg("metal_" ++ san.name ++ ".o");
-            link_cmd.addFileArg(metal_obj);
-        }
+            if (enable_neon) {
+                const neon_cc = b.addSystemCommand(&.{
+                    "cc",
+                    "-std=c11",
+                    "-O1",
+                    "-g",
+                    "-Wall",
+                    "-Wextra",
+                });
+                if (werror) neon_cc.addArg("-Werror");
+                if (!is_darwin) neon_cc.addArg("-pthread");
+                neon_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+                neon_cc.addDirectoryArg(b.path("src/simd"));
+                neon_cc.addArg("-c");
+                neon_cc.addFileArg(b.path("src/simd/neon_arm64.c"));
+                neon_cc.addArg("-o");
+                const neon_obj = neon_cc.addOutputFileArg("neon_" ++ san.name ++ ".o");
+                link_cmd.addFileArg(neon_obj);
+            }
 
-        link_cmd.addArtifactArg(lib);
-        if (enable_metal) {
-            link_cmd.addArgs(&.{ "-framework", "Foundation", "-framework", "Metal" });
-        }
-        link_cmd.addArg("-o");
-        const out_bin = link_cmd.addOutputFileArg("jrip_" ++ san.name);
+            if (enable_metal) {
+                const metal_cc = b.addSystemCommand(&.{
+                    "cc",
+                    "-fobjc-arc",
+                    "-O1",
+                    "-g",
+                    "-Wall",
+                    "-Wextra",
+                });
+                if (werror) metal_cc.addArg("-Werror");
+                metal_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+                metal_cc.addDirectoryArg(b.path("src/metal"));
+                metal_cc.addArg("-c");
+                metal_cc.addFileArg(b.path("src/metal/metal_bridge.m"));
+                metal_cc.addArg("-o");
+                const metal_obj = metal_cc.addOutputFileArg("metal_" ++ san.name ++ ".o");
+                link_cmd.addFileArg(metal_obj);
+            }
 
-        const run_san = std.Build.Step.Run.create(b, "run " ++ san.name);
-        run_san.addFileArg(out_bin);
-        sanitize_step.dependOn(&run_san.step);
+            link_cmd.addArtifactArg(lib_san_zig);
+            if (!is_darwin) link_cmd.addArg("-pthread");
+            if (enable_metal) {
+                link_cmd.addArgs(&.{ "-framework", "Foundation", "-framework", "Metal" });
+            }
+            link_cmd.addArg("-o");
+            const out_bin = link_cmd.addOutputFileArg("jrip_" ++ san.name);
+
+            const run_san = std.Build.Step.Run.create(b, "run " ++ san.name);
+            run_san.addFileArg(out_bin);
+            sanitize_step.dependOn(&run_san.step);
+        }
     }
 
-    // Pure-Zig mutation testing runner (`zig build mutate` or `zig build mutate -- <filter>`).
+    // Pure-Zig mutation testing runner (`zig build mutate`, `-- --check`, or `-- <filter>`).
     const mutate_exe = b.addExecutable(.{
         .name = "mutate_runner",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/mutate.zig"),
             .target = b.graph.host,
             .optimize = .safe,
+            .link_libc = true,
         }),
     });
     const run_mutate = b.addRunArtifact(mutate_exe);
     run_mutate.addArg(b.graph.zig_exe);
     run_mutate.setCwd(b.path("."));
     run_mutate.addPassthruArgs();
-    const mutate_step = b.step("mutate", "Run pure-Zig mutation testing suite (18 mutants)");
+    const mutate_step = b.step("mutate", "Run pure-Zig mutation testing suite (26 mutants)");
     mutate_step.dependOn(&run_mutate.step);
 }

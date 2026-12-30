@@ -1055,7 +1055,14 @@ fn writeExtractedRecord(
                         try writeJsonEscaped(w, val.raw);
                     }
                 },
-                .number, .bool, .null, .object, .array => try w.writeAll(val.raw),
+                .number => {
+                    if (jrip.structural.isValidJsonNumber(val.raw)) {
+                        try w.writeAll(val.raw);
+                    } else {
+                        try writeJsonEscaped(w, val.raw);
+                    }
+                },
+                .bool, .null, .object, .array => try w.writeAll(val.raw),
             }
         }
         try w.writeAll("}\n");
@@ -1409,6 +1416,10 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         var last_m: u64 = 0;
         var last_hash: u64 = 0;
         var last_zc: bool = false;
+        var all_iters_ok = true;
+        var iter0_nl: u64 = 0;
+        var iter0_m: u64 = 0;
+        var iter0_hash: u64 = 0;
 
         for (0..iters) |it| {
             var iter_ns: u64 = 0;
@@ -1467,15 +1478,26 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             last_hash = hasher.final();
             times[it] = iter_ns;
             gpu_times[it] = iter_gpu_ns;
+            if (eng == .scalar) {
+                if (it == 0) {
+                    iter0_nl = last_nl;
+                    iter0_m = last_m;
+                    iter0_hash = last_hash;
+                } else if (last_nl != iter0_nl or last_m != iter0_m or last_hash != iter0_hash) {
+                    all_iters_ok = false;
+                }
+            } else if (last_nl != ref_nl or last_m != ref_m or last_hash != ref_first_hash) {
+                all_iters_ok = false;
+            }
         }
 
         std.mem.sort(u64, times, {}, std.sort.asc(u64));
         std.mem.sort(u64, gpu_times, {}, std.sort.asc(u64));
 
         if (eng == .scalar) {
-            ref_nl = last_nl;
-            ref_m = last_m;
-            ref_first_hash = last_hash;
+            ref_nl = iter0_nl;
+            ref_m = iter0_m;
+            ref_first_hash = iter0_hash;
         }
 
         try rows.append(gpa, .{
@@ -1487,7 +1509,7 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             .p99_ns = percentile(times, 0.99),
             .min_ns = times[0],
             .gpu_p50_ns = percentile(gpu_times, 0.50),
-            .verified = (last_nl == ref_nl and last_m == ref_m and last_hash == ref_first_hash),
+            .verified = all_iters_ok,
             .used_zero_copy = (eng == .metal and last_zc),
         });
     }
@@ -1678,7 +1700,10 @@ fn cmdBenchMulti(
         var last_m: u64 = 0;
         var last_hash: u64 = 0;
         var last_zc = false;
-        var counts_ok = true;
+        var all_iters_ok = true;
+        var iter0_nl: u64 = 0;
+        var iter0_m: u64 = 0;
+        var iter0_hash: u64 = 0;
 
         for (0..iters) |it| {
             var iter_ns: u64 = 0;
@@ -1740,16 +1765,25 @@ fn cmdBenchMulti(
             last_hash = hasher.final();
             times[it] = iter_ns;
             gpu_times[it] = iter_gpu_ns;
+            if (eng == .scalar) {
+                if (it == 0) {
+                    iter0_nl = last_nl;
+                    iter0_m = last_m;
+                    iter0_hash = last_hash;
+                    @memcpy(ref_counts, counts_buf);
+                } else if (last_nl != iter0_nl or last_m != iter0_m or last_hash != iter0_hash or !std.mem.eql(u64, ref_counts, counts_buf)) {
+                    all_iters_ok = false;
+                }
+            } else if (last_nl != ref_nl or last_m != ref_m or last_hash != ref_hash or !std.mem.eql(u64, ref_counts, counts_buf)) {
+                all_iters_ok = false;
+            }
         }
         std.mem.sort(u64, times, {}, std.sort.asc(u64));
         std.mem.sort(u64, gpu_times, {}, std.sort.asc(u64));
         if (eng == .scalar) {
-            ref_nl = last_nl;
-            ref_m = last_m;
-            ref_hash = last_hash;
-            @memcpy(ref_counts, counts_buf);
-        } else {
-            counts_ok = std.mem.eql(u64, ref_counts, counts_buf);
+            ref_nl = iter0_nl;
+            ref_m = iter0_m;
+            ref_hash = iter0_hash;
         }
         try rows.append(gpa, .{
             .engine = eng,
@@ -1760,7 +1794,7 @@ fn cmdBenchMulti(
             .p99_ns = percentile(times, 0.99),
             .min_ns = times[0],
             .gpu_p50_ns = percentile(gpu_times, 0.50),
-            .verified = (last_nl == ref_nl and last_m == ref_m and last_hash == ref_hash and counts_ok),
+            .verified = all_iters_ok,
             .used_zero_copy = (eng == .metal and last_zc),
         });
     }
@@ -1900,6 +1934,10 @@ fn cmdBenchStructural(
         var last_nl: u64 = 0;
         var last_s: u64 = 0;
         var last_hash: u64 = 0;
+        var all_iters_ok = true;
+        var iter0_nl: u64 = 0;
+        var iter0_s: u64 = 0;
+        var iter0_hash: u64 = 0;
         for (0..iters) |it| {
             var iter_ns: u64 = 0;
             last_nl = 0;
@@ -1945,12 +1983,23 @@ fn cmdBenchStructural(
             }
             last_hash = hasher.final();
             times[it] = iter_ns;
+            if (eng == .scalar) {
+                if (it == 0) {
+                    iter0_nl = last_nl;
+                    iter0_s = last_s;
+                    iter0_hash = last_hash;
+                } else if (last_nl != iter0_nl or last_s != iter0_s or last_hash != iter0_hash) {
+                    all_iters_ok = false;
+                }
+            } else if (last_nl != ref_nl or last_s != ref_s or last_hash != ref_hash) {
+                all_iters_ok = false;
+            }
         }
         std.mem.sort(u64, times, {}, std.sort.asc(u64));
         if (eng == .scalar) {
-            ref_nl = last_nl;
-            ref_s = last_s;
-            ref_hash = last_hash;
+            ref_nl = iter0_nl;
+            ref_s = iter0_s;
+            ref_hash = iter0_hash;
         }
         try rows.append(gpa, .{
             .engine = eng,
@@ -1961,7 +2010,7 @@ fn cmdBenchStructural(
             .p99_ns = percentile(times, 0.99),
             .min_ns = times[0],
             .gpu_p50_ns = 0,
-            .verified = (last_nl == ref_nl and last_s == ref_s and last_hash == ref_hash),
+            .verified = all_iters_ok,
         });
     }
 
@@ -2248,4 +2297,63 @@ test "ensureAllRowsVerified rejects MISMATCH rows" {
         .verified = false,
     }};
     try std.testing.expectError(error.BenchmarkVerificationFailed, ensureAllRowsVerified(&bad_rows));
+}
+
+test "writeExtractedRecord handles unescape, invalid escapes, invalid scalars, writeJsonEscaped control chars, and LF output" {
+    const gpa = std.testing.allocator;
+
+    // 1. unescape=true TSV mode & invalid-escape / invalid-number --json fallbacks
+    {
+        const sample = "{\"s\":\"a\\nb\\uD83D\\uDE00\",\"bad_esc\":\"\\x\",\"bad_num\":tru}\n";
+        var idx = try jrip.indexStructureOwned(gpa, sample, .{
+            .engine = .neon,
+            .include_scalars = true,
+            .collect_offsets = true,
+        });
+        defer idx.deinit();
+        var cur = jrip.StructuralCursor.init(sample, idx.structural_offsets);
+        const rec = cur.nextLine().?;
+
+        var tsv_buf: [256]u8 = undefined;
+        var tsv_w: Io.Writer = .fixed(&tsv_buf);
+        try std.testing.expect(try writeExtractedRecord(gpa, &tsv_w, rec, &.{"s"}, true, false));
+        try std.testing.expectEqualStrings("a\nb😀\n", tsv_w.buffered());
+
+        var json_buf: [256]u8 = undefined;
+        var json_w: Io.Writer = .fixed(&json_buf);
+        try std.testing.expect(try writeExtractedRecord(gpa, &json_w, rec, &.{ "bad_esc", "bad_num" }, false, true));
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, json_w.buffered(), "\n"), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("\\x", parsed.value.object.get("bad_esc").?.string);
+        try std.testing.expectEqualStrings("tru", parsed.value.object.get("bad_num").?.string);
+    }
+
+    // 2. writeJsonEscaped escapes control chars including \b, \f, and 0x00..0x1F
+    {
+        var out_buf: [128]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        try writeJsonEscaped(&out_w, "\x00\x08\x0c\x1f\t\r\n\"\\");
+        try std.testing.expectEqualStrings("\"\\u0000\\b\\f\\u001f\\t\\r\\n\\\"\\\\\"", out_w.buffered());
+    }
+
+    // 3. writeMatchedLines exact output for pat == "\n"
+    {
+        const lines = "first\nsecond\n";
+        var res = try jrip.scanBufferOwned(gpa, lines, 0, .{
+            .engine = .scalar,
+            .pattern = "\n",
+            .collect_newlines = false,
+            .collect_matches = true,
+        });
+        defer res.deinit();
+        var out_buf: [64]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var printed: usize = 0;
+        var hit_limit = false;
+        var hl: std.ArrayList(HighlightRange) = .empty;
+        defer hl.deinit(gpa);
+        try writeMatchedLines(gpa, &out_w, lines, res.match_offsets, 1, 0, false, "", false, &printed, &hit_limit, &hl);
+        try std.testing.expectEqualStrings("first\nsecond\n", out_w.buffered());
+        try std.testing.expectEqual(@as(usize, 2), printed);
+    }
 }

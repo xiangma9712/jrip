@@ -37,8 +37,92 @@ _Static_assert(sizeof(jrip_index_stats_t) == 56, "jrip_index_stats_t size mismat
 typedef struct {
     const uint8_t *data;
     size_t len;
+    size_t mapped_len;
+    uint64_t expect_nl;
+    uint64_t expect_m;
+    int test_metal;
     int ok;
 } thread_ctx_t;
+
+static void *worker_mt_fn(void *arg) {
+    thread_ctx_t *ctx = (thread_ctx_t *)arg;
+    const uint8_t *pat = (const uint8_t *)"input_tokens";
+    jrip_scan_options_t opts = {
+        .engine = JRIP_ENGINE_NEON_MT,
+        .quote_mode = JRIP_QUOTE_ANY,
+        .pattern = pat,
+        .pattern_len = strlen((const char *)pat),
+        .collect_newlines = 1,
+        .collect_matches = 1,
+        .gpu_threshold_bytes = 0,
+    };
+    uint64_t nl_tiny[16];
+    uint64_t m_tiny[16];
+    jrip_scan_stats_t st;
+    for (int i = 0; i < 4; ++i) {
+        opts.engine = (i % 2 == 0) ? JRIP_ENGINE_NEON_MT : JRIP_ENGINE_NEON;
+        opts.quote_mode = (i == 3) ? JRIP_QUOTE_OUTSIDE_STR : JRIP_QUOTE_ANY;
+        if (jrip_scan_buffer(ctx->data, ctx->len, ctx->mapped_len, &opts, nl_tiny, 16, m_tiny, 16, &st) != JRIP_OK) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        if (st.newline_count != ctx->expect_nl || st.truncated != 1u) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        if (opts.quote_mode == JRIP_QUOTE_ANY && st.match_count != ctx->expect_m) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        if (ctx->test_metal && i == 1) {
+            jrip_scan_options_t mopts = opts;
+            mopts.engine = JRIP_ENGINE_METAL;
+            mopts.quote_mode = JRIP_QUOTE_ANY;
+            if (jrip_scan_buffer(ctx->data, ctx->len, ctx->mapped_len, &mopts, nl_tiny, 16, m_tiny, 16, &st) != JRIP_OK) {
+                ctx->ok = 0;
+                return NULL;
+            }
+            if (st.newline_count != ctx->expect_nl || st.match_count != ctx->expect_m) {
+                ctx->ok = 0;
+                return NULL;
+            }
+        }
+    }
+    ctx->ok = 1;
+    return NULL;
+}
+
+static void *worker_metal_evict_fn(void *arg) {
+    thread_ctx_t *ctx = (thread_ctx_t *)arg;
+    const uint8_t *pat = (const uint8_t *)"input_tokens";
+    jrip_scan_options_t opts = {
+        .engine = JRIP_ENGINE_METAL,
+        .quote_mode = JRIP_QUOTE_ANY,
+        .pattern = pat,
+        .pattern_len = strlen((const char *)pat),
+        .collect_newlines = 0,
+        .collect_matches = 0,
+        .gpu_threshold_bytes = 0,
+    };
+    jrip_scan_stats_t st;
+    for (int i = 0; i < 6; ++i) {
+        if (jrip_scan_buffer(ctx->data, ctx->len, ctx->mapped_len, &opts, NULL, 0, NULL, 0, &st) != JRIP_OK) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        if (st.newline_count != ctx->expect_nl || st.match_count != ctx->expect_m) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        if (i % 2 == 0) {
+            jrip_evict_buffer(ctx->data, ctx->mapped_len);
+        } else {
+            jrip_metal_clear_cache();
+        }
+    }
+    ctx->ok = 1;
+    return NULL;
+}
 
 static void *worker_fn(void *arg) {
     thread_ctx_t *ctx = (thread_ctx_t *)arg;
@@ -280,6 +364,10 @@ int main(void) {
         for (int i = 0; i < 4; ++i) {
             ctxs[i].data = (const uint8_t *)sample;
             ctxs[i].len = len;
+            ctxs[i].mapped_len = 0;
+            ctxs[i].expect_nl = 2u;
+            ctxs[i].expect_m = 3u;
+            ctxs[i].test_metal = 0;
             ctxs[i].ok = 0;
             CHECK(pthread_create(&threads[i], NULL, worker_fn, &ctxs[i]) == 0);
         }
@@ -287,6 +375,192 @@ int main(void) {
             CHECK(pthread_join(threads[i], NULL) == 0);
             CHECK(ctxs[i].ok == 1);
         }
+    }
+
+    /* 7. Missing edge-case & error-path coverage across all public C ABI functions */
+    {
+        const uint8_t *pat = (const uint8_t *)"input_tokens";
+        jrip_scan_options_t s_opts = {
+            .engine = JRIP_ENGINE_AUTO,
+            .quote_mode = JRIP_QUOTE_ANY,
+            .pattern = pat,
+            .pattern_len = strlen((const char *)pat),
+            .collect_newlines = 1,
+            .collect_matches = 1,
+            .gpu_threshold_bytes = 0,
+        };
+        jrip_scan_stats_t st;
+        /* Empty buffer len == 0 */
+        CHECK(jrip_scan_buffer(NULL, 0, 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_OK);
+        CHECK(st.bytes_scanned == 0u && st.newline_count == 0u && st.match_count == 0u);
+
+        /* jrip_scan_file error paths */
+        CHECK(jrip_scan_file(NULL, 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_INVALID_ARG);
+        CHECK(jrip_scan_file("/tmp/jrip_definitely_nonexistent_file_xyz", 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_IO);
+
+        /* jrip_scan_multi edge/error paths */
+        const uint8_t *bad_pats[1] = { NULL };
+        size_t bad_lens[1] = { 4 };
+        jrip_multi_scan_options_t m_opts = {
+            .engine = JRIP_ENGINE_AUTO,
+            .quote_mode = JRIP_QUOTE_ANY,
+            .patterns = NULL,
+            .pattern_lens = NULL,
+            .num_patterns = 0,
+            .collect_newlines = 1,
+            .collect_matches = 1,
+            .gpu_threshold_bytes = 0,
+        };
+        uint64_t nl_arr[4];
+        jrip_multi_match_t mm_arr[1];
+        CHECK(jrip_scan_multi(NULL, 0, 0, &m_opts, NULL, 0, NULL, 0, NULL, NULL) == JRIP_OK);
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, NULL, NULL, 0, NULL, 0, NULL, &st) == JRIP_ERR_INVALID_ARG);
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, nl_arr, 4, NULL, 0, NULL, &st) == JRIP_OK);
+        CHECK(st.newline_count == 2u && st.match_count == 0u);
+
+        m_opts.num_patterns = 1;
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, NULL, 0, NULL, 0, NULL, &st) == JRIP_ERR_INVALID_ARG);
+        m_opts.patterns = bad_pats;
+        m_opts.pattern_lens = bad_lens;
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, NULL, 0, NULL, 0, NULL, &st) == JRIP_ERR_INVALID_ARG);
+
+        const uint8_t *good_pats[2] = { (const uint8_t *)"input_tokens", (const uint8_t *)"sk-proj-" };
+        size_t good_lens[2] = { 12, 8 };
+        m_opts.patterns = good_pats;
+        m_opts.pattern_lens = good_lens;
+        m_opts.num_patterns = 2;
+        m_opts.engine = 99u;
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, NULL, 0, NULL, 0, NULL, &st) == JRIP_ERR_INVALID_ARG);
+        m_opts.engine = JRIP_ENGINE_AUTO;
+        m_opts.quote_mode = 99u;
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, NULL, 0, NULL, 0, NULL, &st) == JRIP_ERR_INVALID_ARG);
+        m_opts.quote_mode = JRIP_QUOTE_ANY;
+        CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &m_opts, NULL, 0, mm_arr, 1, NULL, &st) == JRIP_OK);
+        CHECK(st.match_count == 4u && st.matches_written == 1u && st.truncated == 1u);
+
+        /* jrip_index_structure edge/error paths */
+        jrip_index_options_t i_opts = { .engine = JRIP_ENGINE_AUTO, .include_scalars = 1, .collect_offsets = 1 };
+        jrip_index_stats_t ist;
+        uint64_t s_tiny[2];
+        CHECK(jrip_index_structure(NULL, 0, &i_opts, NULL, 0, NULL, 0, &ist) == JRIP_OK);
+        CHECK(ist.bytes_scanned == 0u && ist.structural_count == 0u);
+        CHECK(jrip_index_structure((const uint8_t *)sample, len, NULL, NULL, 0, NULL, 0, &ist) == JRIP_ERR_INVALID_ARG);
+        CHECK(jrip_index_structure(NULL, 10, &i_opts, NULL, 0, NULL, 0, &ist) == JRIP_ERR_INVALID_ARG);
+        i_opts.engine = 99u;
+        CHECK(jrip_index_structure((const uint8_t *)sample, len, &i_opts, NULL, 0, NULL, 0, &ist) == JRIP_ERR_INVALID_ARG);
+        i_opts.engine = JRIP_ENGINE_AUTO;
+        CHECK(jrip_index_structure((const uint8_t *)sample, len, &i_opts, s_tiny, 2, NULL, 0, &ist) == JRIP_OK);
+        CHECK(ist.structurals_written == 2u && ist.truncated == 1u);
+    }
+
+    /* 8. >= 1.125 MiB MT + 64B NEON + Metal + concurrent cache eviction stress test (for ASan/UBSan/TSan) */
+    {
+        const size_t mapped_len = 1152u * 1024u; /* multiple of 16 KiB, > 512 KiB JRIP_MT_MIN_BYTES */
+        uint8_t *big = (uint8_t *)mmap(NULL, mapped_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(big != MAP_FAILED);
+
+        size_t pos = 0;
+        uint64_t reps = 0;
+        while (pos + len <= mapped_len) {
+            memcpy(big + pos, sample, len);
+            pos += len;
+            reps++;
+        }
+        const size_t big_len = pos;
+        const uint64_t expect_nl = reps * 2u;
+        const uint64_t expect_m = reps * 3u;
+
+        const uint8_t *pat = (const uint8_t *)"input_tokens";
+        jrip_scan_options_t s_opts = {
+            .engine = JRIP_ENGINE_NEON_MT,
+            .quote_mode = JRIP_QUOTE_ANY,
+            .pattern = pat,
+            .pattern_len = strlen((const char *)pat),
+            .collect_newlines = 1,
+            .collect_matches = 1,
+            .gpu_threshold_bytes = 0,
+        };
+        uint64_t nl_tiny[16];
+        uint64_t m_tiny[16];
+        jrip_scan_stats_t st;
+
+        /* Phase 1 & Phase 2 (outside/inside) with NEON_MT and truncated caps */
+        CHECK(jrip_scan_buffer(big, big_len, mapped_len, &s_opts, nl_tiny, 16, m_tiny, 16, &st) == JRIP_OK);
+        CHECK(st.newline_count == expect_nl && st.match_count == expect_m && st.truncated == 1u);
+
+        const uint8_t *qpat = (const uint8_t *)"\"input_tokens\"";
+        s_opts.pattern = qpat;
+        s_opts.pattern_len = strlen((const char *)qpat);
+        s_opts.quote_mode = JRIP_QUOTE_OUTSIDE_STR;
+        CHECK(jrip_scan_buffer(big, big_len, mapped_len, &s_opts, nl_tiny, 16, m_tiny, 16, &st) == JRIP_OK);
+        CHECK(st.newline_count == expect_nl && st.match_count == reps * 2u && st.truncated == 1u);
+
+        const uint8_t *in_pat = (const uint8_t *)"sk-proj-";
+        s_opts.pattern = in_pat;
+        s_opts.pattern_len = strlen((const char *)in_pat);
+        s_opts.quote_mode = JRIP_QUOTE_INSIDE_STR;
+        CHECK(jrip_scan_buffer(big, big_len, mapped_len, &s_opts, nl_tiny, 16, m_tiny, 16, &st) == JRIP_OK);
+        CHECK(st.newline_count == expect_nl && st.match_count == reps && st.truncated == 1u);
+
+        /* Multi-pattern NEON_MT (Phase 1 & Phase 2) + Metal */
+        const uint8_t *pats[2] = { (const uint8_t *)"sk-proj-", (const uint8_t *)"ghp_" };
+        const size_t plens[2] = { 8, 4 };
+        uint64_t counts[2] = { 0, 0 };
+        jrip_multi_match_t mm_tiny[16];
+        jrip_multi_scan_options_t m_opts = {
+            .engine = JRIP_ENGINE_NEON_MT,
+            .quote_mode = JRIP_QUOTE_INSIDE_STR,
+            .patterns = pats,
+            .pattern_lens = plens,
+            .num_patterns = 2,
+            .collect_newlines = 1,
+            .collect_matches = 1,
+            .gpu_threshold_bytes = 0,
+        };
+        CHECK(jrip_scan_multi(big, big_len, mapped_len, &m_opts, nl_tiny, 16, mm_tiny, 16, counts, &st) == JRIP_OK);
+        CHECK(st.newline_count == expect_nl && counts[0] == reps && counts[1] == reps && st.truncated == 1u);
+
+        m_opts.quote_mode = JRIP_QUOTE_ANY;
+        CHECK(jrip_scan_multi(big, big_len, mapped_len, &m_opts, nl_tiny, 16, mm_tiny, 16, counts, &st) == JRIP_OK);
+        CHECK(st.newline_count == expect_nl && counts[0] == reps && counts[1] == reps && st.truncated == 1u);
+
+        if (metal_ok) {
+            m_opts.engine = JRIP_ENGINE_METAL;
+            CHECK(jrip_scan_multi(big, big_len, mapped_len, &m_opts, nl_tiny, 16, mm_tiny, 16, counts, &st) == JRIP_OK);
+            CHECK(st.newline_count == expect_nl && counts[0] == reps && counts[1] == reps);
+        }
+
+        /* Stage 1 NEON_MT with & without newline buffer + truncation */
+        jrip_index_options_t i_opts = { .engine = JRIP_ENGINE_NEON_MT, .include_scalars = 1, .collect_offsets = 1 };
+        jrip_index_stats_t ist;
+        uint64_t s_tiny[16];
+        CHECK(jrip_index_structure(big, big_len, &i_opts, s_tiny, 16, NULL, 0, &ist) == JRIP_OK);
+        CHECK(ist.newline_count == expect_nl && ist.structurals_written == 16u && ist.truncated == 1u);
+        CHECK(jrip_index_structure(big, big_len, &i_opts, s_tiny, 16, nl_tiny, 16, &ist) == JRIP_OK);
+        CHECK(ist.newline_count == expect_nl && ist.newlines_written == 16u && ist.truncated == 1u);
+
+        /* 4-thread concurrent NEON_MT + Metal + cache eviction stress */
+        pthread_t threads[4];
+        thread_ctx_t ctxs[4];
+        for (int i = 0; i < 4; ++i) {
+            ctxs[i].data = big;
+            ctxs[i].len = big_len;
+            ctxs[i].mapped_len = mapped_len;
+            ctxs[i].expect_nl = expect_nl;
+            ctxs[i].expect_m = expect_m;
+            ctxs[i].test_metal = metal_ok;
+            ctxs[i].ok = 0;
+            void *(*fn)(void *) = (metal_ok && i >= 2) ? worker_metal_evict_fn : worker_mt_fn;
+            CHECK(pthread_create(&threads[i], NULL, fn, &ctxs[i]) == 0);
+        }
+        for (int i = 0; i < 4; ++i) {
+            CHECK(pthread_join(threads[i], NULL) == 0);
+            CHECK(ctxs[i].ok == 1);
+        }
+
+        jrip_evict_buffer(big, mapped_len);
+        jrip_metal_clear_cache();
+        munmap(big, mapped_len);
     }
 
     printf("c_abi_test: PASS (version=%s, p_cores=%u, metal=%d, gpu=%s)\n",

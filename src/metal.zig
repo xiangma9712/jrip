@@ -156,6 +156,7 @@ pub fn scan(
     if (rc != 0) {
         return switch (rc) {
             -1 => error.MetalUnavailable,
+            -2 => error.OutOfMemory,
             -4 => error.InvalidMetalArgument,
             -5 => error.MetalInputTooLarge,
             else => error.MetalDispatchFailed,
@@ -239,6 +240,7 @@ pub fn scanMulti(
     if (rc != 0) {
         return switch (rc) {
             -1 => error.MetalUnavailable,
+            -2 => error.OutOfMemory,
             -4 => error.InvalidMetalArgument,
             -5 => error.MetalInputTooLarge,
             else => error.MetalDispatchFailed,

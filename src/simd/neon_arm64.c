@@ -350,11 +350,44 @@ static JripMtSlot g_slots[JRIP_MAX_WORKERS];
 static int ensure_scratch_buf(uint64_t **buf, size_t *cap, size_t needed) {
     if (needed == 0) return 0;
     if (*buf != NULL && *cap >= needed) return 0;
-    uint64_t *next = (uint64_t *)realloc(*buf, needed * sizeof(uint64_t));
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(needed, sizeof(uint64_t), &bytes)) return -1;
+    uint64_t *next = (uint64_t *)realloc(*buf, bytes);
     if (next == NULL) return -1;
     *buf = next;
     *cap = needed;
     return 0;
+}
+
+static size_t compute_init_mt_cap(size_t cap, uint32_t num_threads, size_t min_cap) {
+    size_t half = cap / num_threads;
+    size_t init_cap = (half > SIZE_MAX / 2u) ? cap : (half * 2u);
+    if (init_cap < min_cap) init_cap = min_cap;
+    if (init_cap > cap) init_cap = cap;
+    return init_cap;
+}
+
+static void release_oversized_scratch(uint32_t num_threads) {
+    const size_t max_u64_cap = 524288u; /* 4 MiB per worker slot */
+    const size_t max_mm_cap = 262144u;  /* 4 MiB per worker slot */
+    for (uint32_t w = 0; w < num_threads; ++w) {
+        JripMtSlot *slot = &g_slots[w];
+        if (slot->nl_cap > max_u64_cap) {
+            free(slot->nl_buf);
+            slot->nl_buf = NULL;
+            slot->nl_cap = 0;
+        }
+        if (slot->m_cap > max_u64_cap) {
+            free(slot->m_buf);
+            slot->m_buf = NULL;
+            slot->m_cap = 0;
+        }
+        if (slot->mm_cap > max_mm_cap) {
+            free(slot->mm_buf);
+            slot->mm_buf = NULL;
+            slot->mm_cap = 0;
+        }
+    }
 }
 
 /* ---- Phase 2: Branchless ARM64 NEON + PMULL (`vmull_p64`) Quote Parity ---- */
@@ -703,7 +736,9 @@ void jrip_neon_scan_phase2(
 static int ensure_mm_buf(jrip_multi_match_t **buf, size_t *cap, size_t needed) {
     if (needed == 0) return 0;
     if (*buf != NULL && *cap >= needed) return 0;
-    jrip_multi_match_t *next = (jrip_multi_match_t *)realloc(*buf, needed * sizeof(jrip_multi_match_t));
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(needed, sizeof(jrip_multi_match_t), &bytes)) return -1;
+    jrip_multi_match_t *next = (jrip_multi_match_t *)realloc(*buf, bytes);
     if (next == NULL) return -1;
     *buf = next;
     *cap = needed;
@@ -1300,18 +1335,8 @@ static void jrip_neon_scan_mt_impl(
         }
     }
 
-    size_t init_nl_cap = 0;
-    if (do_collect_nl) {
-        init_nl_cap = (newline_cap / num_threads) * 2u;
-        if (init_nl_cap < 8192u) init_nl_cap = 8192u;
-        if (init_nl_cap > newline_cap) init_nl_cap = newline_cap;
-    }
-    size_t init_m_cap = 0;
-    if (do_collect_m) {
-        init_m_cap = (match_cap / num_threads) * 2u;
-        if (init_m_cap < 8192u) init_m_cap = 8192u;
-        if (init_m_cap > match_cap) init_m_cap = match_cap;
-    }
+    size_t init_nl_cap = do_collect_nl ? compute_init_mt_cap(newline_cap, num_threads, 8192u) : 0;
+    size_t init_m_cap = do_collect_m ? compute_init_mt_cap(match_cap, num_threads, 8192u) : 0;
 
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
@@ -1499,6 +1524,7 @@ static void jrip_neon_scan_mt_impl(
         }
     }
 
+    release_oversized_scratch(num_threads);
     pthread_mutex_unlock(&g_mt_mutex);
 
     out_res->newline_count = total_nl;
@@ -1634,18 +1660,8 @@ void jrip_neon_scan_multi_mt(
         }
     }
 
-    size_t init_nl_cap = 0;
-    if (do_collect_nl) {
-        init_nl_cap = (newline_cap / num_threads) * 2u;
-        if (init_nl_cap < 8192u) init_nl_cap = 8192u;
-        if (init_nl_cap > newline_cap) init_nl_cap = newline_cap;
-    }
-    size_t init_mm_cap = 0;
-    if (do_collect_m) {
-        init_mm_cap = (match_cap / num_threads) * 2u;
-        if (init_mm_cap < 8192u) init_mm_cap = 8192u;
-        if (init_mm_cap > match_cap) init_mm_cap = match_cap;
-    }
+    size_t init_nl_cap = do_collect_nl ? compute_init_mt_cap(newline_cap, num_threads, 8192u) : 0;
+    size_t init_mm_cap = do_collect_m ? compute_init_mt_cap(match_cap, num_threads, 8192u) : 0;
 
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
@@ -1785,6 +1801,7 @@ void jrip_neon_scan_multi_mt(
         }
     }
 
+    release_oversized_scratch(num_threads);
     pthread_mutex_unlock(&g_mt_mutex);
 
     out_res->newline_count = total_nl;
@@ -2161,18 +2178,8 @@ void jrip_neon_index_stage1_mt(
         bounds[w] = (nl != NULL) ? ((size_t)((const uint8_t *)nl - data) + 1u) : len;
     }
 
-    size_t init_s_cap = 0;
-    if (do_collect_s) {
-        init_s_cap = (structural_cap / num_threads) * 2u;
-        if (init_s_cap < 16384u) init_s_cap = 16384u;
-        if (init_s_cap > structural_cap) init_s_cap = structural_cap;
-    }
-    size_t init_nl_cap = 0;
-    if (do_collect_nl) {
-        init_nl_cap = (newline_cap / num_threads) * 2u;
-        if (init_nl_cap < 8192u) init_nl_cap = 8192u;
-        if (init_nl_cap > newline_cap) init_nl_cap = newline_cap;
-    }
+    size_t init_s_cap = do_collect_s ? compute_init_mt_cap(structural_cap, num_threads, 16384u) : 0;
+    size_t init_nl_cap = do_collect_nl ? compute_init_mt_cap(newline_cap, num_threads, 8192u) : 0;
 
     for (uint32_t w = 0; w < num_threads; ++w) {
         JripMtSlot *slot = &g_slots[w];
@@ -2309,6 +2316,7 @@ void jrip_neon_index_stage1_mt(
         }
     }
 
+    release_oversized_scratch(num_threads);
     pthread_mutex_unlock(&g_mt_mutex);
 
     out_res->newline_count = total_nl;

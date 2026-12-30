@@ -468,6 +468,100 @@ fn writeHighlightedLine(
     if (cur < line.len) try w.writeAll(line[cur..]);
 }
 
+fn lineEndIncludingNewline(buf_data: []const u8, span_end: usize) usize {
+    var e = span_end;
+    while (e < buf_data.len and buf_data[e] != '\n') : (e += 1) {}
+    return if (e < buf_data.len) e + 1 else buf_data.len;
+}
+
+fn writeMatchedLines(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    buf_data: []const u8,
+    offsets: []const u64,
+    pat_len: usize,
+    max_count: usize,
+    show_filename: bool,
+    display_path: []const u8,
+    use_color: bool,
+    printed: *usize,
+    hit_limit: *bool,
+    hl_ranges: *std.ArrayList(HighlightRange),
+) !void {
+    var idx: usize = 0;
+    while (idx < offsets.len) {
+        if (max_count > 0 and printed.* >= max_count) {
+            hit_limit.* = true;
+            break;
+        }
+        const prev_idx = idx;
+        const first_off: usize = @intCast(offsets[idx]);
+        const span = jrip.extractEnclosingLineSpan(buf_data, first_off);
+        const line_end_incl = lineEndIncludingNewline(buf_data, span.end);
+        hl_ranges.clearRetainingCapacity();
+        while (idx < offsets.len) : (idx += 1) {
+            const m_off: usize = @intCast(offsets[idx]);
+            if (m_off >= line_end_incl) break;
+            if (m_off < span.end) {
+                try hl_ranges.append(gpa, .{
+                    .start = m_off - span.start,
+                    .end = @min(m_off - span.start + pat_len, span.end - span.start),
+                });
+            }
+        }
+        std.debug.assert(idx > prev_idx);
+        try writeLinePrefix(w, show_filename, display_path, use_color);
+        try writeHighlightedLine(w, buf_data[span.start..span.end], hl_ranges.items, use_color);
+        try w.writeByte('\n');
+        printed.* += 1;
+    }
+}
+
+fn writeMultiMatchedLines(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    buf_data: []const u8,
+    matches: []const jrip.MultiMatch,
+    patterns: []const []const u8,
+    max_count: usize,
+    show_filename: bool,
+    display_path: []const u8,
+    use_color: bool,
+    printed: *usize,
+    hit_limit: *bool,
+    hl_ranges: *std.ArrayList(HighlightRange),
+) !void {
+    var idx: usize = 0;
+    while (idx < matches.len) {
+        if (max_count > 0 and printed.* >= max_count) {
+            hit_limit.* = true;
+            break;
+        }
+        const prev_idx = idx;
+        const first_off: usize = @intCast(matches[idx].offset);
+        const span = jrip.extractEnclosingLineSpan(buf_data, first_off);
+        const line_end_incl = lineEndIncludingNewline(buf_data, span.end);
+        hl_ranges.clearRetainingCapacity();
+        while (idx < matches.len) : (idx += 1) {
+            const mm = matches[idx];
+            const m_off: usize = @intCast(mm.offset);
+            if (m_off >= line_end_incl) break;
+            if (m_off < span.end) {
+                const plen = patterns[mm.pattern_id].len;
+                try hl_ranges.append(gpa, .{
+                    .start = m_off - span.start,
+                    .end = @min(m_off - span.start + plen, span.end - span.start),
+                });
+            }
+        }
+        std.debug.assert(idx > prev_idx);
+        try writeLinePrefix(w, show_filename, display_path, use_color);
+        try writeHighlightedLine(w, buf_data[span.start..span.end], hl_ranges.items, use_color);
+        try w.writeByte('\n');
+        printed.* += 1;
+    }
+}
+
 fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
     var engine: jrip.Engine = .auto;
     var quote_mode: jrip.QuoteMode = .any;
@@ -638,29 +732,20 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
                     printed += 1;
                 }
             } else {
-                const offsets = res.match_offsets;
-                var idx: usize = 0;
-                while (idx < offsets.len) {
-                    if (max_count > 0 and printed >= max_count) {
-                        hit_limit = true;
-                        break;
-                    }
-                    const first_off: usize = @intCast(offsets[idx]);
-                    const span = jrip.extractEnclosingLineSpan(buf_data, first_off);
-                    hl_ranges.clearRetainingCapacity();
-                    while (idx < offsets.len) : (idx += 1) {
-                        const m_off: usize = @intCast(offsets[idx]);
-                        if (m_off > span.end or (m_off == span.end and span.end != span.start)) break;
-                        try hl_ranges.append(gpa, .{
-                            .start = m_off - span.start,
-                            .end = @min(m_off - span.start + pat.len, span.end - span.start),
-                        });
-                    }
-                    try writeLinePrefix(w, show_filename, display_path, use_color);
-                    try writeHighlightedLine(w, buf_data[span.start..span.end], hl_ranges.items, use_color);
-                    try w.writeByte('\n');
-                    printed += 1;
-                }
+                try writeMatchedLines(
+                    gpa,
+                    w,
+                    buf_data,
+                    res.match_offsets,
+                    pat.len,
+                    max_count,
+                    show_filename,
+                    display_path,
+                    use_color,
+                    &printed,
+                    &hit_limit,
+                    &hl_ranges,
+                );
             }
         } else {
             var res = try jrip.scanMultiOwned(gpa, buf_data, mlen, .{
@@ -696,31 +781,20 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
                     printed += 1;
                 }
             } else {
-                const matches = res.matches;
-                var idx: usize = 0;
-                while (idx < matches.len) {
-                    if (max_count > 0 and printed >= max_count) {
-                        hit_limit = true;
-                        break;
-                    }
-                    const first_off: usize = @intCast(matches[idx].offset);
-                    const span = jrip.extractEnclosingLineSpan(buf_data, first_off);
-                    hl_ranges.clearRetainingCapacity();
-                    while (idx < matches.len) : (idx += 1) {
-                        const mm = matches[idx];
-                        const m_off: usize = @intCast(mm.offset);
-                        if (m_off > span.end or (m_off == span.end and span.end != span.start)) break;
-                        const plen = patterns.items[mm.pattern_id].len;
-                        try hl_ranges.append(gpa, .{
-                            .start = m_off - span.start,
-                            .end = @min(m_off - span.start + plen, span.end - span.start),
-                        });
-                    }
-                    try writeLinePrefix(w, show_filename, display_path, use_color);
-                    try writeHighlightedLine(w, buf_data[span.start..span.end], hl_ranges.items, use_color);
-                    try w.writeByte('\n');
-                    printed += 1;
-                }
+                try writeMultiMatchedLines(
+                    gpa,
+                    w,
+                    buf_data,
+                    res.matches,
+                    patterns.items,
+                    max_count,
+                    show_filename,
+                    display_path,
+                    use_color,
+                    &printed,
+                    &hit_limit,
+                    &hl_ranges,
+                );
             }
         }
     }
@@ -932,7 +1006,7 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     }
 }
 
-fn resolveDottedField(rec: jrip.RecordView, dotted_path: []const u8) ?[]const u8 {
+fn resolveDottedValue(rec: jrip.RecordView, dotted_path: []const u8) ?jrip.Value {
     var cur = rec;
     var it = std.mem.splitScalar(u8, dotted_path, '.');
     var seg = it.next() orelse return null;
@@ -940,7 +1014,67 @@ fn resolveDottedField(rec: jrip.RecordView, dotted_path: []const u8) ?[]const u8
         cur = cur.findObject(seg) orelse return null;
         seg = next_seg;
     }
-    return cur.findField(seg);
+    return cur.findValue(seg);
+}
+
+fn writeExtractedRecord(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    rec: jrip.RecordView,
+    fields: []const []const u8,
+    unescape: bool,
+    as_json: bool,
+) !bool {
+    var any_found = false;
+    for (fields) |fp| {
+        if (resolveDottedValue(rec, fp) != null) {
+            any_found = true;
+            break;
+        }
+    }
+    if (!any_found) return false;
+
+    if (as_json) {
+        try w.writeByte('{');
+        var first_kv = true;
+        for (fields) |fp| {
+            const val = resolveDottedValue(rec, fp) orelse continue;
+            if (!first_kv) try w.writeByte(',');
+            first_kv = false;
+            try writeJsonEscaped(w, fp);
+            try w.writeByte(':');
+            switch (val.kind) {
+                .string => {
+                    if (std.mem.indexOfScalar(u8, val.raw, '\\') == null) {
+                        try writeJsonEscaped(w, val.raw);
+                    } else if (jrip.structural.unescapeString(gpa, val.raw)) |decoded| {
+                        defer gpa.free(decoded);
+                        try writeJsonEscaped(w, decoded);
+                    } else |_| {
+                        // Fall back to escaping raw bytes so `--json` never emits invalid JSON.
+                        try writeJsonEscaped(w, val.raw);
+                    }
+                },
+                .number, .bool, .null, .object, .array => try w.writeAll(val.raw),
+            }
+        }
+        try w.writeAll("}\n");
+    } else {
+        for (fields, 0..) |fp, fi| {
+            if (fi > 0) try w.writeByte('\t');
+            if (resolveDottedValue(rec, fp)) |val| {
+                if (unescape and val.kind == .string and val.raw.len > 0 and std.mem.indexOfScalar(u8, val.raw, '\\') != null) {
+                    const decoded = jrip.structural.unescapeString(gpa, val.raw) catch val.raw;
+                    defer if (decoded.ptr != val.raw.ptr) gpa.free(decoded);
+                    try w.writeAll(decoded);
+                } else {
+                    try w.writeAll(val.raw);
+                }
+            }
+        }
+        try w.writeByte('\n');
+    }
+    return true;
 }
 
 fn writeJsonEscaped(w: *Io.Writer, s: []const u8) !void {
@@ -1078,58 +1212,9 @@ fn cmdExtract(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !
                 hit_limit = true;
                 break;
             }
-            var any_found = false;
-            for (fields.items) |fp| {
-                if (resolveDottedField(rec, fp) != null) {
-                    any_found = true;
-                    break;
-                }
+            if (try writeExtractedRecord(gpa, w, rec, fields.items, unescape, as_json)) {
+                emitted += 1;
             }
-            if (!any_found) continue;
-
-            if (as_json) {
-                try w.writeByte('{');
-                var first_kv = true;
-                for (fields.items) |fp| {
-                    const val = resolveDottedField(rec, fp) orelse continue;
-                    if (!first_kv) try w.writeByte(',');
-                    first_kv = false;
-                    try writeJsonEscaped(w, fp);
-                    try w.writeByte(':');
-                    if (val.len > 0 and (val[0] == '{' or val[0] == '[' or
-                        val[0] == '-' or (val[0] >= '0' and val[0] <= '9') or
-                        std.mem.eql(u8, val, "true") or
-                        std.mem.eql(u8, val, "false") or
-                        std.mem.eql(u8, val, "null")))
-                    {
-                        try w.writeAll(val);
-                    } else if (unescape) {
-                        const decoded = jrip.structural.unescapeString(gpa, val) catch val;
-                        defer if (decoded.ptr != val.ptr) gpa.free(decoded);
-                        try writeJsonEscaped(w, decoded);
-                    } else {
-                        try w.writeByte('"');
-                        try w.writeAll(val);
-                        try w.writeByte('"');
-                    }
-                }
-                try w.writeAll("}\n");
-            } else {
-                for (fields.items, 0..) |fp, fi| {
-                    if (fi > 0) try w.writeByte('\t');
-                    if (resolveDottedField(rec, fp)) |val| {
-                        if (unescape and val.len > 0 and std.mem.indexOfScalar(u8, val, '\\') != null) {
-                            const decoded = jrip.structural.unescapeString(gpa, val) catch val;
-                            defer if (decoded.ptr != val.ptr) gpa.free(decoded);
-                            try w.writeAll(decoded);
-                        } else {
-                            try w.writeAll(val);
-                        }
-                    }
-                }
-                try w.writeByte('\n');
-            }
-            emitted += 1;
         }
     }
 
@@ -1483,6 +1568,13 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             });
         }
     }
+    try ensureAllRowsVerified(rows.items);
+}
+
+fn ensureAllRowsVerified(rows: []const EngineBenchRow) !void {
+    for (rows) |r| {
+        if (!r.verified) return error.BenchmarkVerificationFailed;
+    }
 }
 
 /// Benchmarks single-pass multi-pattern scanning (up to 32 comma-separated rules).
@@ -1732,6 +1824,7 @@ fn cmdBenchMulti(
             });
         }
     }
+    try ensureAllRowsVerified(rows.items);
 }
 
 /// Benchmarks the structural JSONL indexer (with or without scalar starts).
@@ -1911,6 +2004,7 @@ fn cmdBenchStructural(
             });
         }
     }
+    try ensureAllRowsVerified(rows.items);
 }
 
 fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u8) !void {
@@ -2029,4 +2123,129 @@ fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u
         @as(f64, @floatFromInt(written)) / (1024.0 * 1024.0),
         written,
     });
+}
+
+test "writeMatchedLines terminates and deduplicates on CRLF, LF, empty lines, and color" {
+    const gpa = std.testing.allocator;
+    const sample = "alpha\r\nbeta\r\n\r\naaa\n";
+
+    // Matching `\r`, `\n`, `\r\n`, and `a` must always terminate and emit deduplicated lines.
+    for ([_][]const u8{ "\r", "\n", "\r\n", "a" }) |pat| {
+        var res = try jrip.scanBufferOwned(gpa, sample, 0, .{
+            .engine = .scalar,
+            .pattern = pat,
+            .collect_matches = true,
+        });
+        defer res.deinit();
+
+        var out_buf: [512]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var printed: usize = 0;
+        var hit_limit = false;
+        var hl: std.ArrayList(HighlightRange) = .empty;
+        defer hl.deinit(gpa);
+
+        try writeMatchedLines(gpa, &out_w, sample, res.match_offsets, pat.len, 0, false, "", std.mem.eql(u8, pat, "a"), &printed, &hit_limit, &hl);
+        const written = out_w.buffered();
+
+        if (std.mem.eql(u8, pat, "a")) {
+            try std.testing.expectEqual(@as(usize, 3), printed);
+            try std.testing.expect(std.mem.indexOf(u8, written, ansi_match ++ "a" ++ ansi_reset) != null);
+        } else if (std.mem.eql(u8, pat, "\r") or std.mem.eql(u8, pat, "\r\n")) {
+            try std.testing.expectEqual(@as(usize, 3), printed);
+            try std.testing.expectEqualStrings("alpha\nbeta\n\n", written);
+        } else {
+            try std.testing.expectEqual(@as(usize, 4), printed);
+        }
+    }
+}
+
+test "writeMultiMatchedLines terminates on CRLF and highlights multiple patterns" {
+    const gpa = std.testing.allocator;
+    const sample = "foo bar\r\nbaz\r\n";
+    const pats = [_][]const u8{ "\r", "foo", "bar" };
+    var res = try jrip.scanMultiOwned(gpa, sample, 0, .{
+        .engine = .scalar,
+        .patterns = &pats,
+        .collect_matches = true,
+    });
+    defer res.deinit();
+
+    var out_buf: [512]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var printed: usize = 0;
+    var hit_limit = false;
+    var hl: std.ArrayList(HighlightRange) = .empty;
+    defer hl.deinit(gpa);
+
+    try writeMultiMatchedLines(gpa, &out_w, sample, res.matches, &pats, 0, false, "", true, &printed, &hit_limit, &hl);
+    try std.testing.expectEqual(@as(usize, 2), printed);
+    const written = out_w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, written, ansi_match ++ "foo" ++ ansi_reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, ansi_match ++ "bar" ++ ansi_reset) != null);
+}
+
+test "writeExtractedRecord preserves JSON string vs scalar types and decodes UTF-16 surrogates" {
+    const gpa = std.testing.allocator;
+    const sample = "{\"s_num\":\"123\",\"s_bool\":\"true\",\"s_null\":\"null\",\"s_obj\":\"{x}\",\"n\":123,\"b\":true,\"emoji\":\"hi \\uD83D\\uDE00\"}\n";
+    var idx = try jrip.indexStructureOwned(gpa, sample, .{
+        .engine = .neon,
+        .include_scalars = true,
+        .collect_offsets = true,
+    });
+    defer idx.deinit();
+
+    var cur = jrip.StructuralCursor.init(sample, idx.structural_offsets);
+    const rec = cur.nextLine().?;
+    const fields = [_][]const u8{ "s_num", "s_bool", "s_null", "s_obj", "n", "b", "emoji" };
+
+    var out_buf: [1024]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    try std.testing.expect(try writeExtractedRecord(gpa, &out_w, rec, &fields, false, true));
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, out_w.buffered(), "\n"), .{});
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("s_num").? == .string);
+    try std.testing.expectEqualStrings("123", obj.get("s_num").?.string);
+    try std.testing.expect(obj.get("s_bool").? == .string);
+    try std.testing.expectEqualStrings("true", obj.get("s_bool").?.string);
+    try std.testing.expect(obj.get("s_null").? == .string);
+    try std.testing.expectEqualStrings("null", obj.get("s_null").?.string);
+    try std.testing.expect(obj.get("s_obj").? == .string);
+    try std.testing.expectEqualStrings("{x}", obj.get("s_obj").?.string);
+    try std.testing.expect(obj.get("n").? == .integer);
+    try std.testing.expectEqual(@as(i64, 123), obj.get("n").?.integer);
+    try std.testing.expect(obj.get("b").? == .bool);
+    try std.testing.expectEqual(true, obj.get("b").?.bool);
+    try std.testing.expectEqualStrings("hi 😀", obj.get("emoji").?.string);
+}
+
+test "ensureAllRowsVerified rejects MISMATCH rows" {
+    const ok_rows = [_]EngineBenchRow{.{
+        .engine = .scalar,
+        .bytes = 1,
+        .newlines = 0,
+        .matches = 0,
+        .p50_ns = 1,
+        .p99_ns = 1,
+        .min_ns = 1,
+        .gpu_p50_ns = 0,
+        .verified = true,
+    }};
+    try ensureAllRowsVerified(&ok_rows);
+
+    const bad_rows = [_]EngineBenchRow{.{
+        .engine = .neon,
+        .bytes = 1,
+        .newlines = 0,
+        .matches = 1,
+        .p50_ns = 1,
+        .p99_ns = 1,
+        .min_ns = 1,
+        .gpu_p50_ns = 0,
+        .verified = false,
+    }};
+    try std.testing.expectError(error.BenchmarkVerificationFailed, ensureAllRowsVerified(&bad_rows));
 }

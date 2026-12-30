@@ -88,16 +88,15 @@ pub fn scanBuffer(
         .simd => try simd.scanPortableSimd(allocator, data, opts, out),
         .neon => try simd.scanNeon(allocator, data, opts, out),
         .neon_mt => try simd.scanNeonMt(allocator, data, opts, out),
-        .metal => metal.scan(data, mapped_len, opts, out) catch |err| {
+        .metal => metal.scan(data, mapped_len, opts, out) catch |err| blk: {
             if (opts.engine == .auto and err == error.MetalInputTooLarge) {
                 if (simd.hasHardwareNeon()) {
-                    const st = if (data.len >= 512 * 1024)
+                    break :blk if (data.len >= 512 * 1024)
                         try simd.scanNeonMt(allocator, data, opts, out)
                     else
                         try simd.scanNeon(allocator, data, opts, out);
-                    return st;
                 }
-                return try simd.scanPortableSimd(allocator, data, opts, out);
+                break :blk try simd.scanPortableSimd(allocator, data, opts, out);
             }
             return err;
         },

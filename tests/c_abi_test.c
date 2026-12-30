@@ -203,8 +203,16 @@ int main(void) {
         CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &opts, nl, 8, mm, 8, counts, &st) == JRIP_OK);
         CHECK(st.match_count == 2u);
 
-        /* Reject >32 patterns */
+        /* Reject >32 patterns using real 33-element arrays (no OOB stack reads) */
+        const uint8_t *pats33[33];
+        size_t plens33[33];
+        for (size_t i = 0; i < 33; ++i) {
+            pats33[i] = (const uint8_t *)"sk-proj-";
+            plens33[i] = 8;
+        }
         jrip_multi_scan_options_t too_many = opts;
+        too_many.patterns = pats33;
+        too_many.pattern_lens = plens33;
         too_many.num_patterns = 33;
         CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &too_many, nl, 8, mm, 8, counts, &st) == JRIP_ERR_INVALID_ARG);
     }

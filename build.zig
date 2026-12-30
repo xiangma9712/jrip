@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const SanitizeMode = enum { none, asan_ubsan, tsan };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -25,6 +27,18 @@ pub fn build(b: *std.Build) void {
         "Enable hand-tuned ARM64 NEON C kernel (default: true on aarch64)",
     ) orelse is_arm64;
 
+    const werror = b.option(
+        bool,
+        "werror",
+        "Treat C/ObjC compiler warnings as errors (default: false)",
+    ) orelse false;
+
+    const sanitize = b.option(
+        SanitizeMode,
+        "sanitize",
+        "Enable C/ObjC sanitizers: none | asan_ubsan | tsan (default: none)",
+    ) orelse .none;
+
     const zon = @import("build.zig.zon");
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_metal", enable_metal);
@@ -32,18 +46,41 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", zon.version);
     const build_options_mod = build_options.createModule();
 
-    const c_flags: []const []const u8 = switch (optimize) {
-        .Debug => &.{ "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseSafe => &.{ "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseFast => &.{ "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseSmall => &.{ "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror" },
+    const opt_flag: []const u8 = switch (optimize) {
+        .debug => "-O0",
+        .safe => "-O2",
+        .fast => "-O3",
+        .small => "-Os",
     };
-    const objc_flags: []const []const u8 = switch (optimize) {
-        .Debug => &.{ "-fobjc-arc", "-O0", "-g", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseSafe => &.{ "-fobjc-arc", "-O2", "-g", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseFast => &.{ "-fobjc-arc", "-O3", "-Wall", "-Wextra", "-Werror" },
-        .ReleaseSmall => &.{ "-fobjc-arc", "-Os", "-Wall", "-Wextra", "-Werror" },
-    };
+
+    var c_flag_list: std.ArrayList([]const u8) = .empty;
+    c_flag_list.appendSlice(b.allocator, &.{ "-std=c11", opt_flag, "-Wall", "-Wextra" }) catch @panic("OOM");
+    if (optimize == .debug or optimize == .safe) c_flag_list.append(b.allocator, "-g") catch @panic("OOM");
+    if (werror) c_flag_list.append(b.allocator, "-Werror") catch @panic("OOM");
+
+    var objc_flag_list: std.ArrayList([]const u8) = .empty;
+    objc_flag_list.appendSlice(b.allocator, &.{ "-fobjc-arc", opt_flag, "-Wall", "-Wextra" }) catch @panic("OOM");
+    if (optimize == .debug or optimize == .safe) objc_flag_list.append(b.allocator, "-g") catch @panic("OOM");
+    if (werror) objc_flag_list.append(b.allocator, "-Werror") catch @panic("OOM");
+
+    if (sanitize != .none and is_darwin) {
+        @panic("On macOS, Zig 0.17.1's linker cannot link Xcode zippered clang_rt dylibs (and Clang 22 vs Apple Clang ASan ABI differs). Use `zig build sanitize` instead.");
+    }
+
+    switch (sanitize) {
+        .none => {},
+        .asan_ubsan => {
+            c_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }) catch @panic("OOM");
+            objc_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }) catch @panic("OOM");
+        },
+        .tsan => {
+            c_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=thread", "-fno-omit-frame-pointer" }) catch @panic("OOM");
+            objc_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=thread", "-fno-omit-frame-pointer" }) catch @panic("OOM");
+        },
+    }
+
+    const c_flags = c_flag_list.items;
+    const objc_flags = objc_flag_list.items;
 
     // Public Core OSS Zig module (`@import("jrip")`)
     const jrip_mod = b.addModule("jrip", .{
@@ -163,4 +200,73 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_c_test.step);
+
+    // Native C/ObjC sanitizer verification using system `cc` (handles Xcode ASan/UBSan/TSan runtimes cleanly).
+    const sanitize_step = b.step("sanitize", "Run ASan+UBSan and TSan on C/ObjC kernels and C11 ABI test");
+    inline for (.{
+        .{ .name = "asan_ubsan", .flag = "-fsanitize=address,undefined" },
+        .{ .name = "tsan", .flag = "-fsanitize=thread" },
+    }) |san| {
+        const link_cmd = b.addSystemCommand(&.{
+            "cc",
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+        });
+        if (werror) link_cmd.addArg("-Werror");
+        link_cmd.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+        link_cmd.addDirectoryArg(b.path("include"));
+        link_cmd.addFileArg(b.path("tests/c_abi_test.c"));
+
+        if (enable_neon) {
+            const neon_cc = b.addSystemCommand(&.{
+                "cc",
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+            });
+            if (werror) neon_cc.addArg("-Werror");
+            neon_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+            neon_cc.addDirectoryArg(b.path("src/simd"));
+            neon_cc.addArg("-c");
+            neon_cc.addFileArg(b.path("src/simd/neon_arm64.c"));
+            neon_cc.addArg("-o");
+            const neon_obj = neon_cc.addOutputFileArg("neon_" ++ san.name ++ ".o");
+            link_cmd.addFileArg(neon_obj);
+        }
+
+        if (enable_metal) {
+            const metal_cc = b.addSystemCommand(&.{
+                "cc",
+                "-fobjc-arc",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+            });
+            if (werror) metal_cc.addArg("-Werror");
+            metal_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+            metal_cc.addDirectoryArg(b.path("src/metal"));
+            metal_cc.addArg("-c");
+            metal_cc.addFileArg(b.path("src/metal/metal_bridge.m"));
+            metal_cc.addArg("-o");
+            const metal_obj = metal_cc.addOutputFileArg("metal_" ++ san.name ++ ".o");
+            link_cmd.addFileArg(metal_obj);
+        }
+
+        link_cmd.addArtifactArg(lib);
+        if (enable_metal) {
+            link_cmd.addArgs(&.{ "-framework", "Foundation", "-framework", "Metal" });
+        }
+        link_cmd.addArg("-o");
+        const out_bin = link_cmd.addOutputFileArg("jrip_" ++ san.name);
+
+        const run_san = std.Build.Step.Run.create(b, "run " ++ san.name);
+        run_san.addFileArg(out_bin);
+        sanitize_step.dependOn(&run_san.step);
+    }
 }

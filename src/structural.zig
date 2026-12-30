@@ -1,6 +1,50 @@
 const std = @import("std");
 
+pub const ValueKind = enum {
+    string,
+    number,
+    bool,
+    null,
+    object,
+    array,
+};
+
+pub const Value = struct {
+    kind: ValueKind,
+    raw: []const u8,
+};
+
+fn classifyScalar(raw: []const u8) ValueKind {
+    if (std.mem.eql(u8, raw, "null")) return .null;
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "false")) return .bool;
+    return .number;
+}
+
+/// Decodes a `\uXXXX` (and optional UTF-16 surrogate pair `\uYYYY`) starting at `raw[i]`
+/// where `raw[i] == 'u'`. Updates `i` to the index of the last consumed byte.
+fn decodeUnicodeEscape(raw: []const u8, i: *usize, utf8_buf: *[4]u8) !usize {
+    if (i.* + 4 >= raw.len) return error.InvalidEscape;
+    const hi = std.fmt.parseInt(u16, raw[i.* + 1 .. i.* + 5], 16) catch return error.InvalidEscape;
+    i.* += 4;
+    var cp: u21 = hi;
+    if (hi >= 0xD800 and hi <= 0xDBFF) {
+        // High surrogate must be immediately followed by a low surrogate `\uDC00..\uDFFF`.
+        if (i.* + 6 >= raw.len or raw[i.* + 1] != '\\' or raw[i.* + 2] != 'u') {
+            return error.InvalidEscape;
+        }
+        const lo = std.fmt.parseInt(u16, raw[i.* + 3 .. i.* + 7], 16) catch return error.InvalidEscape;
+        if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidEscape;
+        i.* += 6;
+        cp = 0x10000 + ((@as(u21, hi - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+    } else if (hi >= 0xDC00 and hi <= 0xDFFF) {
+        // Unpaired low surrogate is invalid UTF-8 / JSON.
+        return error.InvalidEscape;
+    }
+    return std.unicode.utf8Encode(cp, utf8_buf) catch return error.InvalidEscape;
+}
+
 /// Decodes a JSON string payload (without surrounding quotes) into a newly allocated UTF-8 slice.
+/// Properly decodes UTF-16 surrogate pairs (e.g. `\uD83D\uDE00` -> `😀`).
 pub fn unescapeString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -25,11 +69,8 @@ pub fn unescapeString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
             'r' => try out.append(allocator, '\r'),
             't' => try out.append(allocator, '\t'),
             'u' => {
-                if (i + 4 >= raw.len) return error.InvalidEscape;
-                const cp = std.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16) catch return error.InvalidEscape;
-                i += 4;
                 var utf8_buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidEscape;
+                const n = try decodeUnicodeEscape(raw, &i, &utf8_buf);
                 try out.appendSlice(allocator, utf8_buf[0..n]);
             },
             else => return error.InvalidEscape,
@@ -39,7 +80,7 @@ pub fn unescapeString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 /// Zero-allocation equality check between a raw JSON string payload (which may contain escapes
-/// like `\u0074` or `\"`) and an unescaped target key.
+/// like `\u0074`, `\"`, or UTF-16 surrogate pairs) and an unescaped target key.
 fn keyEquals(raw: []const u8, target: []const u8) bool {
     if (std.mem.indexOfScalar(u8, raw, '\\') == null) {
         return std.mem.eql(u8, raw, target);
@@ -81,11 +122,8 @@ fn keyEquals(raw: []const u8, target: []const u8) bool {
                 t += 1;
             },
             'u' => {
-                if (i + 4 >= raw.len) return false;
-                const cp = std.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16) catch return false;
-                i += 4;
                 var utf8_buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return false;
+                const n = decodeUnicodeEscape(raw, &i, &utf8_buf) catch return false;
                 if (t + n > target.len or !std.mem.eql(u8, target[t .. t + n], utf8_buf[0..n])) return false;
                 t += n;
             },
@@ -154,7 +192,7 @@ fn findMatchingClose(data: []const u8, tokens: []const u64, open_idx: usize, lin
 /// Nesting-aware zero-DOM On-Demand cursor over a single JSON object (bounded to `line_end`).
 ///
 /// Only matches direct child keys at depth 0 of this object (nested keys inside sub-objects
-/// or arrays do NOT shadow top-level keys). Works both when Stage 1 ran with
+/// or arrays do NOT shadow top-level keys). Works both when indexing ran with
 /// `include_scalars = true` and `include_scalars = false`.
 pub const RecordView = struct {
     data: []const u8,
@@ -164,16 +202,14 @@ pub const RecordView = struct {
     fn findFieldTokenSpan(self: RecordView, key: []const u8) ?struct {
         val_tok_idx: usize,
         colon_off: usize,
+        val_kind: ValueKind,
         val_slice: []const u8,
-        is_object: bool,
-        is_array: bool,
         close_tok_idx: usize,
     } {
         if (self.tokens.len < 2) return null;
-        var idx: usize = 0;
         const root_off: usize = @intCast(self.tokens[0]);
         if (root_off >= self.line_end or self.data[root_off] != '{') return null;
-        idx = 1;
+        var idx: usize = 1;
 
         while (idx < self.tokens.len) {
             const k_off: usize = @intCast(self.tokens[idx]);
@@ -203,8 +239,6 @@ pub const RecordView = struct {
             const matched = keyEquals(k_raw, key);
             const v_idx = idx + 2;
 
-            // Determine value end / next sibling token index even when include_scalars = false
-            var next_idx = v_idx;
             if (v_idx < self.tokens.len) {
                 const v_off: usize = @intCast(self.tokens[v_idx]);
                 if (v_off < self.line_end) {
@@ -216,14 +250,12 @@ pub const RecordView = struct {
                             return .{
                                 .val_tok_idx = v_idx,
                                 .colon_off = c_off,
+                                .val_kind = if (vb == '{') .object else .array,
                                 .val_slice = self.data[v_off .. close_off + 1],
-                                .is_object = (vb == '{'),
-                                .is_array = (vb == '['),
                                 .close_tok_idx = close_idx,
                             };
                         }
-                        next_idx = close_idx + 1;
-                        idx = next_idx;
+                        idx = close_idx + 1;
                         continue;
                     } else if (vb == '"') {
                         if (matched) {
@@ -231,23 +263,21 @@ pub const RecordView = struct {
                             return .{
                                 .val_tok_idx = v_idx,
                                 .colon_off = c_off,
+                                .val_kind = .string,
                                 .val_slice = str_val,
-                                .is_object = false,
-                                .is_array = false,
                                 .close_tok_idx = v_idx,
                             };
                         }
                         idx = v_idx + 1;
                         continue;
                     } else if (vb == ',' or vb == '}') {
-                        // Stage 1 ran with include_scalars = false: scalar lies between `:` and `,`/`}`.
                         if (matched) {
+                            const s = readScalarAtBounded(self.data, c_off + 1, self.line_end);
                             return .{
                                 .val_tok_idx = v_idx,
                                 .colon_off = c_off,
-                                .val_slice = readScalarAtBounded(self.data, c_off + 1, self.line_end),
-                                .is_object = false,
-                                .is_array = false,
+                                .val_kind = classifyScalar(s),
+                                .val_slice = s,
                                 .close_tok_idx = v_idx,
                             };
                         }
@@ -255,12 +285,12 @@ pub const RecordView = struct {
                         continue;
                     } else {
                         if (matched) {
+                            const s = readScalarAtBounded(self.data, v_off, self.line_end);
                             return .{
                                 .val_tok_idx = v_idx,
                                 .colon_off = c_off,
-                                .val_slice = readScalarAtBounded(self.data, v_off, self.line_end),
-                                .is_object = false,
-                                .is_array = false,
+                                .val_kind = classifyScalar(s),
+                                .val_slice = s,
                                 .close_tok_idx = v_idx,
                             };
                         }
@@ -270,12 +300,12 @@ pub const RecordView = struct {
                 }
             }
             if (matched) {
+                const s = readScalarAtBounded(self.data, c_off + 1, self.line_end);
                 return .{
                     .val_tok_idx = v_idx,
                     .colon_off = c_off,
-                    .val_slice = readScalarAtBounded(self.data, c_off + 1, self.line_end),
-                    .is_object = false,
-                    .is_array = false,
+                    .val_kind = classifyScalar(s),
+                    .val_slice = s,
                     .close_tok_idx = v_idx,
                 };
             }
@@ -284,20 +314,23 @@ pub const RecordView = struct {
         return null;
     }
 
-    /// Finds the raw byte slice of the value for the first direct child key matching `key`.
-    /// - String values: returns unquoted raw string slice (escape sequences intact).
-    /// - Object / array values: returns the complete balanced JSON slice `{...}` / `[...]`.
-    /// - Scalar values (numbers, bool, null): returns the trimmed token slice (works even
-    ///   when Stage 1 ran with `include_scalars = false`).
-    pub fn findField(self: RecordView, key: []const u8) ?[]const u8 {
+    /// Finds the typed value (`kind` + raw slice) for the first direct child key matching `key`.
+    pub fn findValue(self: RecordView, key: []const u8) ?Value {
         const hit = self.findFieldTokenSpan(key) orelse return null;
-        return hit.val_slice;
+        return .{ .kind = hit.val_kind, .raw = hit.val_slice };
+    }
+
+    /// Finds the raw byte slice of the value for the first direct child key matching `key`.
+    /// Prefer `findValue` when the caller needs to distinguish strings like `"123"` from numbers.
+    pub fn findField(self: RecordView, key: []const u8) ?[]const u8 {
+        const v = self.findValue(key) orelse return null;
+        return v.raw;
     }
 
     /// Returns a nested `ObjectView` for direct child key `key` if its value is a JSON object.
     pub fn findObject(self: RecordView, key: []const u8) ?RecordView {
         const hit = self.findFieldTokenSpan(key) orelse return null;
-        if (!hit.is_object) return null;
+        if (hit.val_kind != .object) return null;
         return .{
             .data = self.data,
             .tokens = self.tokens[hit.val_tok_idx .. hit.close_tok_idx + 1],
@@ -308,7 +341,7 @@ pub const RecordView = struct {
     /// Returns an `ArrayView` for direct child key `key` if its value is a JSON array.
     pub fn findArray(self: RecordView, key: []const u8) ?ArrayView {
         const hit = self.findFieldTokenSpan(key) orelse return null;
-        if (!hit.is_array) return null;
+        if (hit.val_kind != .array) return null;
         return ArrayView.init(self.data, self.tokens[hit.val_tok_idx .. hit.close_tok_idx + 1], self.line_end);
     }
 };
@@ -334,25 +367,23 @@ pub const ArrayView = struct {
         };
     }
 
-    pub fn next(self: *ArrayView) ?[]const u8 {
+    pub fn nextValue(self: *ArrayView) ?Value {
         while (self.idx < self.tokens.len) {
             const off: usize = @intCast(self.tokens[self.idx]);
             if (off >= self.line_end) return null;
             const b = self.data[off];
             if (b == ']') {
-                // Handle scalar right before `]` when include_scalars = false
                 const s = readScalarAtBounded(self.data, self.prev_delim_off + 1, self.line_end);
                 self.prev_delim_off = off;
                 self.idx = self.tokens.len;
-                if (s.len > 0) return s;
+                if (s.len > 0) return .{ .kind = classifyScalar(s), .raw = s };
                 return null;
             }
             if (b == ',') {
-                // Scalar element between prev_delim_off and this `,` when include_scalars = false
                 const s = readScalarAtBounded(self.data, self.prev_delim_off + 1, self.line_end);
                 self.prev_delim_off = off;
                 self.idx += 1;
-                if (s.len > 0) return s;
+                if (s.len > 0) return .{ .kind = classifyScalar(s), .raw = s };
                 continue;
             }
             if (b == '{' or b == '[') {
@@ -360,7 +391,6 @@ pub const ArrayView = struct {
                 const close_off: usize = @intCast(self.tokens[close_idx]);
                 self.idx = close_idx + 1;
                 self.prev_delim_off = close_off;
-                // Consume optional following comma so next call doesn't re-read closing brace
                 if (self.idx < self.tokens.len) {
                     const noff: usize = @intCast(self.tokens[self.idx]);
                     if (noff < self.line_end and self.data[noff] == ',') {
@@ -368,7 +398,7 @@ pub const ArrayView = struct {
                         self.idx += 1;
                     }
                 }
-                return self.data[off .. close_off + 1];
+                return .{ .kind = if (b == '{') .object else .array, .raw = self.data[off .. close_off + 1] };
             }
             if (b == '"') {
                 const str_val = readStringAtBounded(self.data, off, self.line_end) orelse return null;
@@ -381,9 +411,8 @@ pub const ArrayView = struct {
                         self.idx += 1;
                     }
                 }
-                return str_val;
+                return .{ .kind = .string, .raw = str_val };
             }
-            // Explicit scalar start token (include_scalars = true)
             const s = readScalarAtBounded(self.data, off, self.line_end);
             self.idx += 1;
             self.prev_delim_off = off + s.len;
@@ -394,9 +423,14 @@ pub const ArrayView = struct {
                     self.idx += 1;
                 }
             }
-            return s;
+            return .{ .kind = classifyScalar(s), .raw = s };
         }
         return null;
+    }
+
+    pub fn next(self: *ArrayView) ?[]const u8 {
+        const v = self.nextValue() orelse return null;
+        return v.raw;
     }
 };
 
@@ -434,12 +468,12 @@ pub const StructuralCursor = struct {
     }
 };
 
-test "StructuralCursor respects nesting depth, nested objects, arrays, escapes, and include_scalars=false" {
+test "StructuralCursor respects nesting depth, ValueKind, UTF-16 surrogates, arrays, escapes, and include_scalars=false" {
     const dispatcher = @import("dispatcher.zig");
     const gpa = std.testing.allocator;
 
     const sample =
-        "{\"meta\":{\"id\":\"wrong\"},\"id\":\"right\",\"tool\":\"Read\",\"is_error\":false,\"usage\":{\"input_tokens\":1234},\"items\":[10,\"two\",{\"k\":3}],\"\\u0074ag\":\"ok\"}\n" ++
+        "{\"meta\":{\"inner\":{\"x\":1},\"id\":\"wrong\"},\"id\":\"right\",\"tool\":\"Read\",\"is_error\":false,\"usage\":{\"input_tokens\":1234},\"items\":[10,{\"k\":3},[1,2],\"two\"],\"\\u0074ag\":\"ok\",\"s_num\":\"123\",\"s_bool\":\"true\",\"s_null\":\"null\",\"s_obj\":\"{x}\",\"\\uD83D\\uDE00\":\"smile\"}\n" ++
         "{\"tool\":\"Edit\",\"is_error\":true,\"usage\":{\"input_tokens\":567}}\n";
 
     // 1. With include_scalars = true
@@ -454,25 +488,40 @@ test "StructuralCursor respects nesting depth, nested objects, arrays, escapes, 
         var cur = StructuralCursor.init(sample, idx.structural_offsets);
 
         const rec1 = cur.nextLine().?;
-        // Top-level "id" MUST NOT be shadowed by nested meta.id!
         try std.testing.expectEqualStrings("right", rec1.findField("id").?);
         try std.testing.expectEqualStrings("wrong", rec1.findObject("meta").?.findField("id").?);
         try std.testing.expectEqualStrings("Read", rec1.findField("tool").?);
         try std.testing.expectEqualStrings("false", rec1.findField("is_error").?);
-        // Balanced composite object slice
         try std.testing.expectEqualStrings("{\"input_tokens\":1234}", rec1.findField("usage").?);
         try std.testing.expectEqualStrings("1234", rec1.findObject("usage").?.findField("input_tokens").?);
-        // Direct lookup for nested-only key must return null
         try std.testing.expect(rec1.findField("input_tokens") == null);
-        // Escape-aware key matching (\u0074ag == "tag")
         try std.testing.expectEqualStrings("ok", rec1.findField("tag").?);
+        try std.testing.expectEqualStrings("smile", rec1.findField("😀").?);
 
-        // Array iteration
+        // ValueKind distinguishes stringified scalars from true JSON scalars
+        try std.testing.expectEqual(ValueKind.string, rec1.findValue("s_num").?.kind);
+        try std.testing.expectEqualStrings("123", rec1.findValue("s_num").?.raw);
+        try std.testing.expectEqual(ValueKind.string, rec1.findValue("s_bool").?.kind);
+        try std.testing.expectEqual(ValueKind.string, rec1.findValue("s_null").?.kind);
+        try std.testing.expectEqual(ValueKind.string, rec1.findValue("s_obj").?.kind);
+        try std.testing.expectEqual(ValueKind.bool, rec1.findValue("is_error").?.kind);
+        try std.testing.expectEqual(ValueKind.object, rec1.findValue("usage").?.kind);
+        try std.testing.expectEqual(ValueKind.number, rec1.findObject("usage").?.findValue("input_tokens").?.kind);
+
         var arr = rec1.findArray("items").?;
-        try std.testing.expectEqualStrings("10", arr.next().?);
-        try std.testing.expectEqualStrings("two", arr.next().?);
-        try std.testing.expectEqualStrings("{\"k\":3}", arr.next().?);
-        try std.testing.expect(arr.next() == null);
+        const a0 = arr.nextValue().?;
+        try std.testing.expectEqual(ValueKind.number, a0.kind);
+        try std.testing.expectEqualStrings("10", a0.raw);
+        const a1 = arr.nextValue().?;
+        try std.testing.expectEqual(ValueKind.object, a1.kind);
+        try std.testing.expectEqualStrings("{\"k\":3}", a1.raw);
+        const a2 = arr.nextValue().?;
+        try std.testing.expectEqual(ValueKind.array, a2.kind);
+        try std.testing.expectEqualStrings("[1,2]", a2.raw);
+        const a3 = arr.nextValue().?;
+        try std.testing.expectEqual(ValueKind.string, a3.kind);
+        try std.testing.expectEqualStrings("two", a3.raw);
+        try std.testing.expect(arr.nextValue() == null);
 
         const rec2 = cur.nextLine().?;
         try std.testing.expectEqualStrings("Edit", rec2.findField("tool").?);
@@ -493,8 +542,11 @@ test "StructuralCursor respects nesting depth, nested objects, arrays, escapes, 
 
         var cur = StructuralCursor.init(sc_sample, idx.structural_offsets);
         const rec = cur.nextLine().?;
+        try std.testing.expectEqual(ValueKind.number, rec.findValue("a").?.kind);
         try std.testing.expectEqualStrings("123", rec.findField("a").?);
+        try std.testing.expectEqual(ValueKind.bool, rec.findValue("b").?.kind);
         try std.testing.expectEqualStrings("true", rec.findField("b").?);
+        try std.testing.expectEqual(ValueKind.null, rec.findValue("c").?.kind);
         try std.testing.expectEqualStrings("null", rec.findField("c").?);
 
         var arr = rec.findArray("arr").?;
@@ -504,11 +556,14 @@ test "StructuralCursor respects nesting depth, nested objects, arrays, escapes, 
         try std.testing.expect(arr.next() == null);
     }
 
-    // 3. Unescaped string helper
+    // 3. Unescaped string helper including UTF-16 surrogate pairs & invalid surrogates
     {
-        const dec = try unescapeString(gpa, "hello \\\"world\\\"\\n\\u0041");
+        const dec = try unescapeString(gpa, "hello \\\"world\\\"\\n\\u0041 \\uD83D\\uDE00");
         defer gpa.free(dec);
-        try std.testing.expectEqualStrings("hello \"world\"\nA", dec);
+        try std.testing.expectEqualStrings("hello \"world\"\nA 😀", dec);
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\uD83D"));
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\uDE00"));
+        try std.testing.expectError(error.InvalidEscape, unescapeString(gpa, "\\uD83D\\u0041"));
     }
 
     // 4. Malformed unclosed quote MUST NOT read across `\n` into line 2
@@ -526,5 +581,13 @@ test "StructuralCursor respects nesting depth, nested objects, arrays, escapes, 
         try std.testing.expect(rec1.findField("k") == null);
         const rec2 = cur.nextLine().?;
         try std.testing.expectEqualStrings("line2", rec2.findField("k").?);
+
+        // Direct RecordView with line_end spanning past '\n' must still reject unclosed quote at '\n'.
+        const raw_rec: RecordView = .{
+            .data = bad,
+            .tokens = idx.structural_offsets,
+            .line_end = bad.len,
+        };
+        try std.testing.expect(raw_rec.findField("k") == null);
     }
 }

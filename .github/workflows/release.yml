@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-release:
@@ -17,14 +17,17 @@ jobs:
             zig_target: aarch64-macos.14.0
             os: macos-15
             flags: -Dmetal=true -Dneon=true
+            run_tests: true
           - target: x86_64-linux
             zig_target: x86_64-linux-gnu
             os: ubuntu-latest
             flags: -Dmetal=false -Dneon=false
+            run_tests: true
           - target: aarch64-linux
             zig_target: aarch64-linux-gnu
             os: ubuntu-latest
             flags: -Dmetal=false -Dneon=true
+            run_tests: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -40,9 +43,12 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Run test suite gate (${{ matrix.target }})
+        if: ${{ matrix.run_tests }}
+        run: zig build test -Doptimize=ReleaseFast -Dwerror=true --summary all
       - name: Build release artifact (${{ matrix.target }})
         run: |
-          zig build -Dtarget=${{ matrix.zig_target }} ${{ matrix.flags }} -Doptimize=ReleaseFast
+          zig build -Dtarget=${{ matrix.zig_target }} ${{ matrix.flags }} -Doptimize=ReleaseFast -Dwerror=true
           NAME="jrip-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}/bin" "dist/${NAME}/lib" "dist/${NAME}/include"
           cp zig-out/bin/jrip "dist/${NAME}/bin/"
@@ -58,6 +64,8 @@ jobs:
   publish:
     needs: build-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

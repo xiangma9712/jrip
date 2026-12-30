@@ -44,13 +44,13 @@ pub const CMultiScanOptions = extern struct {
     gpu_threshold_bytes: usize,
 };
 
-pub const CStage1Options = extern struct {
+pub const CIndexOptions = extern struct {
     engine: u32,
     include_scalars: u32,
     collect_offsets: u32,
 };
 
-pub const CStage1Stats = extern struct {
+pub const CIndexStats = extern struct {
     bytes_scanned: u64,
     newline_count: u64,
     structural_count: u64,
@@ -83,8 +83,8 @@ comptime {
         std.debug.assert(@offsetOf(CMultiScanOptions, "num_patterns") == 24);
         std.debug.assert(@offsetOf(CMultiScanOptions, "gpu_threshold_bytes") == 40);
 
-        std.debug.assert(@sizeOf(CStage1Options) == 12);
-        std.debug.assert(@sizeOf(CStage1Stats) == 56);
+        std.debug.assert(@sizeOf(CIndexOptions) == 12);
+        std.debug.assert(@sizeOf(CIndexStats) == 56);
     }
 }
 
@@ -288,15 +288,15 @@ export fn jrip_scan_multi(
     return JRIP_OK;
 }
 
-export fn jrip_index_stage1(
+export fn jrip_index_structure(
     data: ?[*]const u8,
     len: usize,
-    opts: ?*const CStage1Options,
+    opts: ?*const CIndexOptions,
     out_structural_offsets: ?[*]u64,
     structural_cap: usize,
     out_newline_offsets: ?[*]u64,
     newline_cap: usize,
-    out_stats: ?*CStage1Stats,
+    out_stats: ?*CIndexStats,
 ) c_int {
     const o = opts orelse return JRIP_ERR_INVALID_ARG;
     if (len > 0 and data == null) return JRIP_ERR_INVALID_ARG;

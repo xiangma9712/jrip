@@ -12,7 +12,7 @@ Every `jrip` row verifies exact line count, match count, per-pattern counts (whe
 
 ---
 
-## 1A. In-Process Resident UMA Microbenchmark (`64.05 MiB`, `"input_tokens"`, `iters=10`)
+## 1A. In-Process Resident UMA Microbenchmark — Raw Substring Scan (`64.05 MiB`, `"input_tokens"`, `iters=10`)
 
 Measures steady-state scan throughput over already-`mmap`'d, page-faulted resident memory (library embedding scenario). **Do not compare these numbers directly against cold CLI process invocations.**
 
@@ -57,16 +57,16 @@ Includes full process spawn, dynamic linker startup, `open`, `mmap`/read, scan, 
 
 ---
 
-## 3. Phase 2 Quote & Backslash Parity (`64.05 MiB`, Hot UMA, `iters=10`)
+## 3. Quote-Aware Scan (`--outside-strings` / `--in-strings`, `64.05 MiB`, Hot UMA, `iters=10`)
 
 Uses single-pass `\n`-aligned `PMULL` (`vmull_p64`) on CPU (`neon` / `neon-mt`) and a single-`MTLCommandBuffer` 3-pass pipeline with register-resident `uint4` byte extraction on Metal GPU.
 
 | Workload | `scalar` | `simd` (2-pass) | `neon` (1C `PMULL`) | **`neon-mt` (4 P-core)** | `metal` (3-pass GPU) |
 |---|---:|---:|---:|---:|---:|
-| **`--quote outside`** (`"input_tokens"`) | 0.77 GB/s (86.85 ms) | 0.35 GB/s (191.64 ms) | 11.29 GB/s (5.95 ms) | **40.15 GB/s (1.67 ms)** | 6.88 GB/s (9.77 ms, GPU 9.39 ms) `PASS(zc)` |
-| **`--quote inside`** (`sk-proj-`) | 0.74 GB/s (90.94 ms) | 0.35 GB/s (192.02 ms) | 8.51 GB/s (7.89 ms) | **31.37 GB/s (2.14 ms)** | 8.09 GB/s (8.30 ms, GPU 8.05 ms) `PASS(zc)` |
+| **`--outside-strings`** (`"input_tokens"`) | 0.77 GB/s (86.85 ms) | 0.35 GB/s (191.64 ms) | 11.29 GB/s (5.95 ms) | **40.15 GB/s (1.67 ms)** | 6.88 GB/s (9.77 ms, GPU 9.39 ms) `PASS(zc)` |
+| **`--in-strings`** (`sk-proj-`) | 0.74 GB/s (90.94 ms) | 0.35 GB/s (192.02 ms) | 8.51 GB/s (7.89 ms) | **31.37 GB/s (2.14 ms)** | 8.09 GB/s (8.30 ms, GPU 8.05 ms) `PASS(zc)` |
 
-*(Extracting bytes directly from loaded `uint4` registers in `jrip_quote_pass1` and `jrip_scan_phase2` improved Metal Phase 2 throughput **2.2×** for `outside` and **3.1×** for `inside` vs prior device-memory re-reads.)*
+*(Extracting bytes directly from loaded `uint4` registers in `jrip_quote_pass1` and `jrip_scan_phase2` improved Metal quote-aware throughput **2.2×** for `--outside-strings` and **3.1×** for `--in-strings` vs prior device-memory re-reads.)*
 
 ---
 
@@ -85,7 +85,7 @@ Reported in **true raw input bytes scanned per second** across all 9 simultaneou
 
 ---
 
-## 5. JSONL Stage 1 Structural Index (`64.05 MiB`, Hot UMA, `iters=10`)
+## 5. JSONL Structural Index (`64.05 MiB`, Hot UMA, `iters=10`)
 
 Newline-delimited structural tokenizer inspired by `simdjson` (marks `{ } [ ] : ,`, opening `"`, `\n`, and optional scalar starts; **no UTF-8 validation**).
 

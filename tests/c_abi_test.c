@@ -30,8 +30,8 @@ _Static_assert(offsetof(jrip_scan_stats_t, engine_used) == 56, "engine_used offs
 _Static_assert(sizeof(jrip_multi_match_t) == 16, "jrip_multi_match_t size mismatch");
 _Static_assert(offsetof(jrip_multi_match_t, pattern_id) == 8, "pattern_id offset mismatch");
 _Static_assert(sizeof(jrip_multi_scan_options_t) == 48, "jrip_multi_scan_options_t size mismatch");
-_Static_assert(sizeof(jrip_stage1_options_t) == 12, "jrip_stage1_options_t size mismatch");
-_Static_assert(sizeof(jrip_stage1_stats_t) == 56, "jrip_stage1_stats_t size mismatch");
+_Static_assert(sizeof(jrip_index_options_t) == 12, "jrip_index_options_t size mismatch");
+_Static_assert(sizeof(jrip_index_stats_t) == 56, "jrip_index_stats_t size mismatch");
 #endif
 
 typedef struct {
@@ -209,24 +209,24 @@ int main(void) {
         CHECK(jrip_scan_multi((const uint8_t *)sample, len, 0, &too_many, nl, 8, mm, 8, counts, &st) == JRIP_ERR_INVALID_ARG);
     }
 
-    /* 4. Stage 1 structural index (with and without scalar starts) */
+    /* 4. Structural JSONL index (with and without scalar starts) */
     {
         uint64_t s_off[64];
         uint64_t nl_off[8];
-        jrip_stage1_stats_t st_no;
-        jrip_stage1_stats_t st_yes;
-        jrip_stage1_options_t opts_no = {
+        jrip_index_stats_t st_no;
+        jrip_index_stats_t st_yes;
+        jrip_index_options_t opts_no = {
             .engine = JRIP_ENGINE_AUTO,
             .include_scalars = 0,
             .collect_offsets = 1,
         };
-        jrip_stage1_options_t opts_yes = {
+        jrip_index_options_t opts_yes = {
             .engine = JRIP_ENGINE_AUTO,
             .include_scalars = 1,
             .collect_offsets = 1,
         };
-        CHECK(jrip_index_stage1((const uint8_t *)sample, len, &opts_no, s_off, 64, nl_off, 8, &st_no) == JRIP_OK);
-        CHECK(jrip_index_stage1((const uint8_t *)sample, len, &opts_yes, s_off, 64, nl_off, 8, &st_yes) == JRIP_OK);
+        CHECK(jrip_index_structure((const uint8_t *)sample, len, &opts_no, s_off, 64, nl_off, 8, &st_no) == JRIP_OK);
+        CHECK(jrip_index_structure((const uint8_t *)sample, len, &opts_yes, s_off, 64, nl_off, 8, &st_yes) == JRIP_OK);
         CHECK(st_no.newline_count == 2u);
         CHECK(st_yes.newline_count == 2u);
         CHECK(st_yes.structural_count == st_no.structural_count + 3u); /* 100, true, 250 */

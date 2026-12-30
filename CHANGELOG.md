@@ -2,23 +2,26 @@
 
 All notable changes to `jrip` are documented here.
 
+## [Unreleased]
+
+### Changed
+- **ripgrep-style CLI UX**: Default invocation is now `jrip <pattern> [files... | -]`, printing matching JSONL lines (with TTY bold-red highlighting, `NO_COLOR`-aware, and raw pipe-safe output when piped). Removed internal `Phase 1`/`Phase 2`/`Stage 1` terminology from user-facing help, docs, and public C ABI (`jrip_index_structure`, `jrip_index_options_t`, `jrip_index_stats_t`).
+- Added `--in-strings` / `--outside-strings`, repeatable `-e`/`--pattern` (up to 32 rules), `-c`/`--count`, `-o`/`--offsets`, `-m`/`--max-count`, `--color`, `-H`/`--with-filename`, `--no-filename`, `--stats` (stderr), and `--flag=value` parsing across all commands.
+- Removed legacy `scan` subcommand alias and `--lines` flag (pre-public release).
+
+### Added
+- `jrip extract <path>` subcommand powered by the nesting-aware structural indexer (dotted path traversal, repeatable `-f`/`--field`, `-u`/`--unescape`, `--json`).
+- `jrip completions <zsh|bash|fish>` shell completion generator.
+- `LineSpan` and `extractEnclosingLineSpan` helpers in `src/types.zig`.
+
 ## [0.1.0] - 2026-12-29
 
-Initial public release of `jrip`, an Apple Silicon-native Unified Memory JSONL scanner available as both a Zig 0.17.1 module and a C11 static library (`libjrip.a` + `include/jrip.h`) with a standalone CLI.
+Initial release of `jrip`, an Apple Silicon-native Unified Memory JSONL scanner available as both a Zig 0.17.1 module and a C11 static library (`libjrip.a` + `include/jrip.h`) with a standalone CLI.
 
 ### Highlights
 - **Zero-copy `16 KiB`-aligned `mmap` & `BatchArena`**: Uses `PROT_READ | PROT_WRITE` `MAP_PRIVATE` mapping on macOS for Metal `newBufferWithBytesNoCopy`, with a persistent 16-slot LRU `MTLBuffer` cache and overlap-aware pre-`munmap` eviction (`jrip_evict_buffer`).
-- **ARM64 NEON & P-core Parallel Kernels (`neon`, `neon-mt`)**:
-  - Phase 1: 64B-unrolled `vld1q_u8` + `neon_movemask_bulk` + 2-byte prefilter + inline byte compare.
-  - Phase 2: Branchless `PMULL` (`vmull_p64`) quote parity + `find_escaped_64` + exact malformed-JSONL guard, with `\n`-aligned single-pass P-core parallelism (`QOS_CLASS_USER_INITIATED`).
-  - Multi-Pattern: 2-byte Teddy (`vextq_u8` + dual `vqtbl1q_u8` nibble LUTs) supporting up to 32 simultaneous patterns in Phase 1 & Phase 2.
-  - JSONL Stage 1 Structural Indexer: Zero-false-positive two-table `vqtbl1q_u8` classifier + `PMULL` quote parity (newline-delimited, no UTF-8 validation; skips LUT inside strings even with scalar starts enabled).
-- **Metal GPU Compute Kernels (`metal`)**:
-  - Coalesced 128-bit `uint4` + carry-free SWAR Phase 1 kernel (`2048B`/SIMD-group tiles).
-  - Single-`MTLCommandBuffer` 3-pass Phase 2 pipeline (`jrip_quote_pass1` → `jrip_quote_prefix_scan` → `jrip_scan_phase2`) with register-resident `uint4` byte extraction.
-  - Constant-cached 2-byte SWAR multi-pattern Phase 1 kernel with SIMD-group uniform count reduction.
-  - Thread-safe atomic lazy init, checked buffer-size multiplication, and explicit 32-bit atomic input limits (`JRIP_METAL_MAX_BYTES`) with CPU fallback.
-- **Nesting-Aware On-Demand Structural Cursor** (`src/structural.zig`): Depth-tracking `RecordView` / `ObjectView` / `ArrayView` bounded strictly to each line, supporting nested objects, balanced composite slices, `include_scalars = false` fallback, and escape-aware key matching / `unescapeString`.
-- **Standalone CLI** (`jrip`): `info`, `scan`, `count` (with `--batch`, `--quote`, stdin `-` / pipe support, clean stdout piping), `bench` (Wyhash-verified over match & newline offsets), `gen`, and `--version`.
-- **C11 ABI** (`include/jrip.h`, `src/c_abi.zig`): Fixed-width option structs, explicit `jrip_error_t` codes + `jrip_strerror`, `jrip_evict_buffer`, `jrip_metal_clear_cache`, `jrip_metal_device_name`, and strict argument validation.
-- **Verification**: Monoid closure/associativity proof, exhaustive 256-byte production Stage 1 LUT proof + kernel check, exhaustive SWAR proof, bijective 64B backslash boundary matrix, deterministic differential fuzzing up to `1.125 MiB` (>256 Metal chunks), and concurrent C11 ABI integration tests.
+- **ARM64 NEON & P-core Parallel Kernels (`neon`, `neon-mt`)**: 64B-unrolled raw substring scan, branchless `PMULL` (`vmull_p64`) quote-aware matching, 2-byte Teddy multi-pattern scanner (up to 32 rules), and `vqtbl1q_u8` structural JSONL indexer.
+- **Metal GPU Compute Kernels (`metal`)**: Coalesced 128-bit `uint4` + carry-free SWAR raw scan, single-`MTLCommandBuffer` 3-pass quote-aware pipeline, and constant-cached multi-pattern scan with thread-safe lazy init and overflow guards.
+- **Nesting-Aware On-Demand Structural Cursor** (`src/structural.zig`): Depth-tracking `RecordView` / `ObjectView` / `ArrayView` bounded strictly per line, supporting nested objects, balanced composite slices, `include_scalars = false` fallback, and escape-aware key matching / `unescapeString`.
+- **C11 ABI** (`include/jrip.h`, `src/c_abi.zig`) with fixed-width option structs, explicit `jrip_error_t` codes, `jrip_strerror`, `jrip_evict_buffer`, `jrip_metal_clear_cache`, `jrip_metal_device_name`, and strict argument validation.
+- **Verification**: Monoid closure/associativity proof, exhaustive 256-byte production LUT proof + live kernel check, exhaustive SWAR proof, bijective 64B backslash boundary matrix, deterministic differential fuzzing up to `1.125 MiB`, and concurrent C11 ABI integration tests.

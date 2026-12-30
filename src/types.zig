@@ -46,11 +46,11 @@ pub const Engine = enum(u32) {
 };
 
 pub const QuoteMode = enum(u32) {
-    /// Phase 1: match raw byte patterns regardless of JSON string literal boundaries.
+    /// Match raw byte patterns regardless of JSON string literal boundaries.
     any = 0,
-    /// Phase 2: only report matches starting outside JSON string literals (structural keys/values).
+    /// Only report matches starting outside JSON string literals (structural keys/values).
     outside_string = 1,
-    /// Phase 2: only report matches starting inside JSON string literals (e.g. secret scanning).
+    /// Only report matches starting inside JSON string literals (e.g. secret scanning).
     inside_string = 2,
 
     pub fn parse(s: []const u8) ?QuoteMode {
@@ -203,10 +203,15 @@ pub const OwnedStage1Result = struct {
     }
 };
 
-/// Given a byte offset inside `data`, returns the enclosing JSONL line slice (excluding trailing `\n` / `\r`).
-/// This is the heart of Filter-First: only matched lines are sliced, never the entire corpus.
-pub fn extractEnclosingLine(data: []const u8, offset: usize) []const u8 {
-    if (data.len == 0 or offset >= data.len) return "";
+pub const LineSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Given a byte offset inside `data`, returns the enclosing JSONL line byte span
+/// `[start, end)` excluding trailing `\n` / `\r`.
+pub fn extractEnclosingLineSpan(data: []const u8, offset: usize) LineSpan {
+    if (data.len == 0 or offset >= data.len) return .{ .start = 0, .end = 0 };
 
     var start = offset;
     while (start > 0 and data[start - 1] != '\n') : (start -= 1) {}
@@ -216,16 +221,31 @@ pub fn extractEnclosingLine(data: []const u8, offset: usize) []const u8 {
     if (end > start and data[end - 1] == '\r') {
         end -= 1;
     }
-    return data[start..end];
+    return .{ .start = start, .end = end };
+}
+
+/// Given a byte offset inside `data`, returns the enclosing JSONL line slice (excluding trailing `\n` / `\r`).
+/// Only matched lines are sliced, never the entire corpus.
+pub fn extractEnclosingLine(data: []const u8, offset: usize) []const u8 {
+    const span = extractEnclosingLineSpan(data, offset);
+    return data[span.start..span.end];
 }
 
 pub fn alignUp(value: usize, alignment: usize) usize {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-test "extractEnclosingLine handles start, middle, end, and CRLF" {
+test "extractEnclosingLine and extractEnclosingLineSpan handle start, middle, end, and CRLF" {
     const sample = "{\"a\":1}\n{\"b\":2,\"k\":\"v\"}\r\n{\"c\":3}";
     try std.testing.expectEqualStrings("{\"a\":1}", extractEnclosingLine(sample, 2));
     try std.testing.expectEqualStrings("{\"b\":2,\"k\":\"v\"}", extractEnclosingLine(sample, 15));
     try std.testing.expectEqualStrings("{\"c\":3}", extractEnclosingLine(sample, sample.len - 2));
+
+    const s1 = extractEnclosingLineSpan(sample, 2);
+    try std.testing.expectEqual(@as(usize, 0), s1.start);
+    try std.testing.expectEqual(@as(usize, 7), s1.end);
+
+    const s2 = extractEnclosingLineSpan(sample, 15);
+    try std.testing.expectEqual(@as(usize, 8), s2.start);
+    try std.testing.expectEqual(@as(usize, 23), s2.end);
 }

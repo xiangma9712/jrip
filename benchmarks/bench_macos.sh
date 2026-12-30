@@ -6,9 +6,9 @@ set -euo pipefail
 #   1A. Resident UMA Library Microbenchmarks (Phase 1, go-baseline)
 #   1B. End-to-End CLI Wall-Clock p50 (jrip count vs rg vs jq)
 #   2.  Cold-Mapping (warm UBC soft-faults) vs True NVMe Cold (DO_PURGE=1)
-#   3.  Phase 2 Quote-Aware (--quote outside / inside)
+#   3.  Quote-Aware Scan (--outside-strings / --in-strings)
 #   4.  9-Rule Multi-Pattern (--patterns)
-#   5.  JSONL Stage 1 Structural Index (--index)
+#   5.  JSONL Structural Index (--index)
 #   6.  CPU (NEON-MT) vs GPU (Metal) Crossover Sweep (1 MiB..256 MiB)
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -138,11 +138,11 @@ fi
 "$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters 3 --cold --markdown
 echo
 
-echo "## 3. Phase 2 Quote-Aware Scan (\`--quote outside / inside\`)"
+echo "## 3. Quote-Aware Scan (\`--outside-strings / --in-strings\`)"
 echo
-"$JRIP" bench "$TARGET_FILE" --quote outside --pattern "$PATTERN" --iters "$ITERS" --markdown
+"$JRIP" bench "$TARGET_FILE" --outside-strings --pattern "$PATTERN" --iters "$ITERS" --markdown
 echo
-"$JRIP" bench "$TARGET_FILE" --quote inside --pattern 'sk-proj-' --iters "$ITERS" --markdown
+"$JRIP" bench "$TARGET_FILE" --in-strings --pattern 'sk-proj-' --iters "$ITERS" --markdown
 echo
 
 echo "## 4. 9-Rule Multi-Pattern Scan (2-Byte Teddy NEON vs Metal SWAR)"
@@ -150,10 +150,10 @@ echo
 RULES='sk-proj-,sk-ant-,AKIA,ghp_,gho_,github_pat_,xoxb-,AIza,-----BEGIN '
 "$JRIP" bench "$TARGET_FILE" --patterns "$RULES" --iters "$ITERS" --markdown
 echo
-"$JRIP" bench "$TARGET_FILE" --patterns "$RULES" --quote inside --iters "$ITERS" --markdown
+"$JRIP" bench "$TARGET_FILE" --patterns "$RULES" --in-strings --iters "$ITERS" --markdown
 echo
 
-echo "## 5. JSONL Stage 1 Structural Index"
+echo "## 5. JSONL Structural Index"
 echo
 "$JRIP" bench "$TARGET_FILE" --index --iters "$ITERS" --markdown
 echo

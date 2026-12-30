@@ -6,7 +6,7 @@
 
 - **Lower Layer (`jrip` Core OSS — this repository)**:
   - Zero-copy `mmap` structured byte scanner (`src/root.zig`, `libjrip.a`, `include/jrip.h`)
-  - Generic JSONL CLI (`jrip info`, `jrip scan`, `jrip count`, `jrip bench`, `jrip gen`)
+- **Generic JSONL CLI** (`jrip <pattern>`, `count`, `extract`, `completions`, `info`, `bench`, `gen`)
 - **Upper Layer ([`agentlog`](https://github.com/xiangma9712/agentlog))**:
   - Coding-agent JSONL session profiler, token/cache/tool/latency analyzer, and secret auditor built on `jrip`.
 
@@ -28,18 +28,18 @@ Creating and destroying a zero-copy `MTLBuffer` wrapper per scan call incurs `~0
 ## 3. Execution Backends
 
 ### 3.1 Scalar Oracle (`src/scalar.zig`)
-Clean sequential reference implementations for Phase 1, Phase 2, Multi-Pattern (`scanMulti`), and Stage 1 (`indexStage1`). Serves as the ground-truth oracle for every benchmark verification (`Wyhash` over both match and newline offsets) and differential fuzz test.
+Clean sequential reference implementations for raw substring scan, quote-aware scan, multi-pattern (`scanMulti`), and structural indexing (`indexStage1`). Serves as the ground-truth oracle for every benchmark verification (`Wyhash` over both match and newline offsets) and differential fuzz test.
 
 Unified newline-prefixed pattern semantics across all engines:
-- **Phase 1 (`quote_mode == .any`)**: raw byte scan (`\n`-prefixed patterns match identically across scalar, SIMD, NEON, NEON-MT, and Metal).
-- **Phase 2 (`quote_mode != .any`)**: `\n` acts as a JSONL record reset boundary and is never matched as the start of a Phase 2 pattern.
+- **Raw mode (`quote_mode == .any`)**: raw byte scan (`\n`-prefixed patterns match identically across scalar, SIMD, NEON, NEON-MT, and Metal).
+- **Quote-aware mode (`--in-strings` / `--outside-strings`)**: `\n` acts as a JSONL record reset boundary and is never matched as the start of a pattern.
 
 ### 3.2 ARM64 NEON Single-Core (`src/simd/neon_arm64.c`)
-- **Phase 1**: 64B-unrolled `vld1q_u8` + `vceqq_u8` + `neon_movemask_bulk` (`vandq` + 3× `vpaddq`) + 2-byte (`first` & `last`) SIMD prefilter + inlined byte comparison (`jrip_memeq_inline` for `n <= 16`).
-- **Phase 2 (`PMULL`)**: Hardware carry-less multiplication `vmull_p64(unescaped_q, ~0ULL)` computes 64-byte quote parity in a single instruction (`__ARM_FEATURE_CRYPTO` is enabled by default on `aarch64-macos`). Backslash runs straddling 64B boundaries are tracked via `find_escaped_64`. A single branchless guard `((nl_mask & (post_in_quote | escaped)) | (bs_mask & ~post_in_quote)) != 0` falls back to an exact 64B scalar loop for malformed JSONL (unclosed strings hitting `\n` or stray `\` outside strings), preserving 100% equivalence with `scalar.zig`.
+- **Raw scan (`jrip_neon_scan_phase1`)**: 64B-unrolled `vld1q_u8` + `vceqq_u8` + `neon_movemask_bulk` (`vandq` + 3× `vpaddq`) + 2-byte (`first` & `last`) SIMD prefilter + inlined byte comparison (`jrip_memeq_inline` for `n <= 16`).
+- **Quote-aware scan (`PMULL`)**: Hardware carry-less multiplication `vmull_p64(unescaped_q, ~0ULL)` computes 64-byte quote parity in a single instruction (`__ARM_FEATURE_CRYPTO` is enabled by default on `aarch64-macos`). Backslash runs straddling 64B boundaries are tracked via `find_escaped_64`. A single branchless guard `((nl_mask & (post_in_quote | escaped)) | (bs_mask & ~post_in_quote)) != 0` falls back to an exact 64B scalar loop for malformed JSONL (unclosed strings hitting `\n` or stray `\` outside strings), preserving 100% equivalence with `scalar.zig`.
 - **Multi-Pattern (2-Byte Teddy)**: Uses two pairs of 16-byte `vqtbl1q_u8` nibble LUTs (`lo0/hi0` on byte 0 and `lo1/hi1` on byte 1, using zero-extra-load `vextq_u8` for `b0..b2`), intersecting per-lane bucket masks before verifying candidates via `first_byte_mask[256]`.
   - *Known performance cliffs*: 8-bucket Teddy aliasing can raise false-positive candidates for certain byte pairs, and if **any** pattern in the set has length 1, the prefilter drops back to a 1-byte LUT.
-- **JSONL Stage 1 Structural Indexer** *(inspired by simdjson; newline-delimited, no UTF-8 validation)*: Zero-false-positive two-table `vqtbl1q_u8` classifier (`jrip_stage1_lo_cls` / `jrip_stage1_hi_cls`, exported for formal proof correspondence):
+- **JSONL Structural Indexer** *(newline-delimited, no UTF-8 validation)*: Zero-false-positive two-table `vqtbl1q_u8` classifier (`jrip_stage1_lo_cls` / `jrip_stage1_hi_cls`, exported for formal proof correspondence):
   - `0x01`: `' '` (`0x20`)
   - `0x02`: `'\t'` (`0x09`), `'\n'` (`0x0A`), `'\r'` (`0x0D`)
   - `0x04`: `','` (`0x2C`)

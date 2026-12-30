@@ -86,11 +86,17 @@ jobs:
           fi
           ./zig-out/bin/jrip --version
           ./zig-out/bin/jrip count --help >/dev/null
+          ./zig-out/bin/jrip extract --help >/dev/null
+          ./zig-out/bin/jrip completions zsh >/dev/null
+          ./zig-out/bin/jrip completions bash >/dev/null
+          ./zig-out/bin/jrip completions fish >/dev/null
           ./zig-out/bin/jrip bench --help >/dev/null
           ./zig-out/bin/jrip gen --help >/dev/null
-          printf '{"a":1}\n' | ./zig-out/bin/jrip scan '"a"' --lines | grep -q '{"a":1}'
+          printf '{"tool":"Read","usage":{"input_tokens":42},"msg":"sk-proj-AAA"}\n' | ./zig-out/bin/jrip '"input_tokens"' --outside-strings | grep -q '"input_tokens":42'
+          printf '{"tool":"Read","usage":{"input_tokens":42},"msg":"sk-proj-AAA"}\n' | ./zig-out/bin/jrip 'sk-proj-' --in-strings -c | grep -q '^1$'
+          printf '{"tool":"Read","usage":{"input_tokens":42},"msg":"sk-proj-AAA"}\n' | ./zig-out/bin/jrip extract usage.input_tokens | grep -q '^42$'
           ./zig-out/bin/jrip gen --out /tmp/ci_test.jsonl --size-mb 4
           ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --iters 3 --markdown
-          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --quote inside --pattern 'sk-proj-' --iters 3 --markdown
+          ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --in-strings -e 'sk-proj-' --iters 3 --markdown
           ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --patterns 'sk-proj-,sk-ant-,AKIA,ghp_,gho_,github_pat_,xoxb-,AIza,-----BEGIN ' --iters 3 --markdown
           ./zig-out/bin/jrip bench /tmp/ci_test.jsonl --index --scalars --collect-newlines --iters 3 --markdown

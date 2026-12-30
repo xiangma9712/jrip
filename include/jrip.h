@@ -28,11 +28,11 @@ typedef enum jrip_engine {
     JRIP_ENGINE_NEON_MT = 5
 } jrip_engine_t;
 
-/** Filter mode for pattern matching with respect to JSON string quote state (Phase 2). */
+/** Filter mode for matching relative to JSON string literal boundaries. */
 typedef enum jrip_quote_mode {
-    JRIP_QUOTE_ANY = 0,          /**< Phase 1: raw byte match regardless of quote state */
-    JRIP_QUOTE_OUTSIDE_STR = 1,  /**< Phase 2: only match outside JSON string literals */
-    JRIP_QUOTE_INSIDE_STR = 2    /**< Phase 2: only match inside JSON string literals */
+    JRIP_QUOTE_ANY = 0,          /**< Match raw bytes regardless of JSON string boundaries */
+    JRIP_QUOTE_OUTSIDE_STR = 1,  /**< Only match outside JSON string literals (keys/values) */
+    JRIP_QUOTE_INSIDE_STR = 2    /**< Only match inside JSON string literals (e.g. secret scanning) */
 } jrip_quote_mode_t;
 
 typedef struct jrip_scan_options {
@@ -76,13 +76,13 @@ typedef struct jrip_multi_scan_options {
     size_t gpu_threshold_bytes;  /**< 0 uses default threshold (256 MiB) when engine == JRIP_ENGINE_AUTO */
 } jrip_multi_scan_options_t;
 
-typedef struct jrip_stage1_options {
+typedef struct jrip_index_options {
     uint32_t engine;             /**< JRIP_ENGINE_* value */
     uint32_t include_scalars;    /**< Non-zero to also mark first byte of numbers/bool/null */
     uint32_t collect_offsets;    /**< Non-zero to write structural/newline offsets */
-} jrip_stage1_options_t;
+} jrip_index_options_t;
 
-typedef struct jrip_stage1_stats {
+typedef struct jrip_index_stats {
     uint64_t bytes_scanned;
     uint64_t newline_count;
     uint64_t structural_count;
@@ -91,7 +91,7 @@ typedef struct jrip_stage1_stats {
     uint64_t elapsed_ns;
     uint32_t engine_used;
     uint32_t truncated;
-} jrip_stage1_stats_t;
+} jrip_index_stats_t;
 
 /**
  * Thread-safety & zero-copy contract:
@@ -146,8 +146,8 @@ int jrip_scan_file(
 
 /**
  * Single-pass multi-pattern scan (up to 32 patterns simultaneously).
- * Uses 2-byte Teddy NEON prefilter on ARM64 (with optional PMULL Phase 2) or
- * SWAR multi-pattern kernel on Metal GPU (Phase 1).
+ * Uses a 2-byte Teddy NEON prefilter on ARM64 (with optional quote-aware filtering)
+ * or a SWAR multi-pattern kernel on Metal GPU (raw byte matching).
  *
  * `out_pattern_counts` (optional): array of length >= `opts->num_patterns`.
  * Returns JRIP_OK (0) on success, or a negative `jrip_error_t` code on error.
@@ -166,21 +166,21 @@ int jrip_scan_multi(
 );
 
 /**
- * JSONL Stage 1 structural indexer (inspired by simdjson; newline-delimited, no UTF-8 validation).
+ * Structural JSONL indexer (newline-delimited; does not validate UTF-8).
  * Marks `{ } [ ] : ,`, opening `"`, record-boundary `\n`, and optionally
  * the first byte of non-string scalars (numbers, true, false, null).
  *
  * Returns JRIP_OK (0) on success, or a negative `jrip_error_t` code on error.
  */
-int jrip_index_stage1(
+int jrip_index_structure(
     const uint8_t *data,
     size_t len,
-    const jrip_stage1_options_t *opts,
+    const jrip_index_options_t *opts,
     uint64_t *out_structural_offsets,
     size_t structural_cap,
     uint64_t *out_newline_offsets,
     size_t newline_cap,
-    jrip_stage1_stats_t *out_stats
+    jrip_index_stats_t *out_stats
 );
 
 /**

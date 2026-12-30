@@ -140,7 +140,8 @@ kernel void jrip_scan_phase1(
                 if (pat_len > 0u && ch == first_b && pos + uint64_t(pat_len) <= valid_len) {
                     bool ok = true;
                     if (pat_len > 1u) {
-                        if (data[pos + last_off] != last_b) {
+                        if (data[pos + last_off] != last_b ||
+                            data[pos + (pat_len >> 1u)] != pattern[pat_len >> 1u]) {
                             ok = false;
                         } else {
                             for (uint j = 1u; j + 1u < pat_len; ++j) {
@@ -461,7 +462,8 @@ kernel void jrip_scan_phase2(
                     if (pat_len > 0u && ch == first_b && (pre_in_q == want_inside) && pos + uint64_t(pat_len) <= valid_len) {
                         bool ok = true;
                         if (pat_len > 1u) {
-                            if (data[pos + last_off] != last_b) {
+                            if (data[pos + last_off] != last_b ||
+                                data[pos + (pat_len >> 1u)] != pattern[pat_len >> 1u]) {
                                 ok = false;
                             } else {
                                 for (uint j = 1u; j + 1u < pat_len; ++j) {
@@ -586,7 +588,8 @@ kernel void jrip_scan_phase2(
                     if (pat_len > 0u && ch == first_b && (pre_in_q == want_inside) && pos + uint64_t(pat_len) <= valid_len) {
                         bool ok = true;
                         if (pat_len > 1u) {
-                            if (data[pos + last_off] != last_b) {
+                            if (data[pos + last_off] != last_b ||
+                                data[pos + (pat_len >> 1u)] != pattern[pat_len >> 1u]) {
                                 ok = false;
                             } else {
                                 for (uint j = 1u; j + 1u < pat_len; ++j) {
@@ -659,7 +662,8 @@ static inline bool multi_match_at(
     if (plen == 0u || pos + uint64_t(plen) > valid_len) return false;
     uint poff = pats.offsets[p];
     if (plen > 1u) {
-        if (data[pos + uint64_t(plen - 1u)] != pats.pat_bytes[poff + plen - 1u]) {
+        if (data[pos + uint64_t(plen - 1u)] != pats.pat_bytes[poff + plen - 1u] ||
+            data[pos + uint64_t(plen >> 1u)] != pats.pat_bytes[poff + (plen >> 1u)]) {
             return false;
         }
         for (uint j = 1u; j + 1u < plen; ++j) {

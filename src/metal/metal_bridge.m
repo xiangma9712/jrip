@@ -285,8 +285,8 @@ static int jrip_metal_scan_impl(
     if (valid_len > JRIP_METAL_MAX_BYTES) {
         return -5;
     }
-    if (pattern_len > (size_t)UINT32_MAX) {
-        return -4;
+    if (pattern_len > JRIP_METAL_MAX_PATTERN_BYTES) {
+        return -5;
     }
 
     @autoreleasepool {
@@ -425,7 +425,15 @@ static int jrip_metal_scan_impl(
             params.quote_mode = quote_mode;
 
             id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+            if (cmd == nil) {
+                rc = -3;
+                break;
+            }
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (enc == nil) {
+                rc = -3;
+                break;
+            }
 
             if (quote_mode == 0u) {
                 [enc setComputePipelineState:g_phase1_pipeline];
@@ -517,7 +525,7 @@ static int jrip_metal_scan_impl(
             [cmd commit];
             [cmd waitUntilCompleted];
 
-            if ([cmd status] == MTLCommandBufferStatusError) {
+            if ([cmd status] != MTLCommandBufferStatusCompleted) {
                 rc = -3;
                 break;
             }
@@ -630,6 +638,13 @@ int jrip_metal_scan_multi(
     }
     if (valid_len > JRIP_METAL_MAX_BYTES) {
         return -5;
+    }
+    if (num_patterns > 0 && pattern_lens != NULL) {
+        for (uint32_t p = 0; p < num_patterns; ++p) {
+            if (pattern_lens[p] > JRIP_METAL_MAX_PATTERN_BYTES) {
+                return -5;
+            }
+        }
     }
 
     @autoreleasepool {
@@ -806,7 +821,15 @@ int jrip_metal_scan_multi(
             params.quote_mode = 0u;
 
             id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+            if (cmd == nil) {
+                rc = -3;
+                break;
+            }
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (enc == nil) {
+                rc = -3;
+                break;
+            }
             [enc setComputePipelineState:g_multi_phase1_pipeline];
             [enc setBuffer:input_buf offset:0 atIndex:0];
             [enc setBuffer:g_multi_pat_buf offset:0 atIndex:1];
@@ -830,7 +853,7 @@ int jrip_metal_scan_multi(
             [cmd commit];
             [cmd waitUntilCompleted];
 
-            if ([cmd status] == MTLCommandBufferStatusError) {
+            if ([cmd status] != MTLCommandBufferStatusCompleted) {
                 rc = -3;
                 break;
             }

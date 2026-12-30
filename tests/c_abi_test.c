@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "jrip.h"
@@ -557,6 +558,34 @@ int main(void) {
             CHECK(pthread_join(threads[i], NULL) == 0);
             CHECK(ctxs[i].ok == 1);
         }
+
+        /* 9. fork() safety after MT worker pool is live (verifies pthread_atfork reset avoids deadlock) */
+#if !defined(__SANITIZE_THREAD__) && !(defined(__has_feature) && __has_feature(thread_sanitizer))
+        {
+            pid_t pid = fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                jrip_scan_options_t fopts = {
+                    .engine = JRIP_ENGINE_NEON_MT,
+                    .quote_mode = JRIP_QUOTE_ANY,
+                    .pattern = (const uint8_t *)"input_tokens",
+                    .pattern_len = 12,
+                    .collect_newlines = 0,
+                    .collect_matches = 0,
+                    .gpu_threshold_bytes = 0,
+                };
+                jrip_scan_stats_t fst;
+                int rc = jrip_scan_buffer(big, big_len, mapped_len, &fopts, NULL, 0, NULL, 0, &fst);
+                if (rc != JRIP_OK || fst.newline_count != expect_nl || fst.match_count != expect_m) {
+                    _exit(1);
+                }
+                _exit(0);
+            }
+            int status = 0;
+            CHECK(waitpid(pid, &status, 0) == pid);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+#endif
 
         jrip_evict_buffer(big, mapped_len);
         jrip_metal_clear_cache();

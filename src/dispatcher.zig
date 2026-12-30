@@ -58,6 +58,7 @@ fn resolveEngineForBuffer(data: []const u8, mapped_len: usize, opts: types.ScanO
     if (opts.quote_mode == .any and
         data.len >= threshold and
         data.len <= metal.max_gpu_input_bytes and
+        opts.pattern.len <= metal.max_gpu_pattern_bytes and
         isZeroCopyEligible(data, mapped_len) and
         metal.isAvailable())
     {

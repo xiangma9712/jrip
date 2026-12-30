@@ -8,6 +8,9 @@ const embedded_msl_source = @embedFile("metal/kernels.metal");
 /// (4 GiB minus 64 KiB, 16 KiB aligned).
 pub const max_gpu_input_bytes: usize = 0xFFFF_0000;
 
+/// Maximum single-pattern length dispatched to Metal GPU to avoid O(N*M) watchdog stalls.
+pub const max_gpu_pattern_bytes: usize = 4096;
+
 const MetalResult = extern struct {
     newline_count: u64,
     newlines_written: u64,

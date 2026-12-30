@@ -96,6 +96,136 @@ static inline uint64_t neon_movemask_bulk(
     return vgetq_lane_u64(vreinterpretq_u64_u8(sum0), 0);
 }
 
+/*
+ * Strict O(N + M) Knuth-Morris-Pratt fallback for long patterns (>= 64 bytes).
+ * Eliminates adversarial O(N * M) verification worst-cases while preserving exact
+ * quote-mode and newline-counting semantics across slice boundaries.
+ */
+static int jrip_kmp_scan_slice(
+    const uint8_t *data,
+    size_t start,
+    size_t end,
+    size_t total_len,
+    const uint8_t *pattern,
+    size_t pattern_len,
+    uint32_t quote_mode,
+    uint32_t collect_newlines,
+    uint64_t *out_newline_offsets,
+    size_t newline_cap,
+    uint32_t collect_matches,
+    uint64_t *out_match_offsets,
+    size_t match_cap,
+    jrip_neon_result_t *out_res
+) {
+    uint64_t nl_count = 0;
+    uint64_t nl_written = 0;
+    uint64_t m_count = 0;
+    uint64_t m_written = 0;
+    uint32_t truncated = 0;
+
+    const int do_collect_nl = (collect_newlines != 0 && out_newline_offsets != NULL && newline_cap > 0);
+    const int do_collect_m = (collect_matches != 0 && out_match_offsets != NULL && match_cap > 0);
+
+    size_t *lps = (size_t *)malloc(pattern_len * sizeof(size_t));
+    if (lps == NULL) return -1;
+    uint8_t *q_ring = NULL;
+    if (quote_mode != 0) {
+        q_ring = (uint8_t *)malloc(pattern_len);
+        if (q_ring == NULL) {
+            free(lps);
+            return -1;
+        }
+    }
+
+    /* Build KMP LPS table in O(M) */
+    lps[0] = 0;
+    size_t len = 0;
+    for (size_t i = 1; i < pattern_len; ) {
+        if (pattern[i] == pattern[len]) {
+            lps[i++] = ++len;
+        } else if (len != 0) {
+            len = lps[len - 1];
+        } else {
+            lps[i++] = 0;
+        }
+    }
+
+    const size_t scan_end = (pattern_len > 0 && end <= total_len && total_len - end >= pattern_len - 1)
+                                ? (end + pattern_len - 1)
+                                : total_len;
+    size_t j = 0;
+    uint64_t in_q = 0;
+    uint64_t odd_bs = 0;
+
+    for (size_t i = start; i < scan_end; ++i) {
+        const uint8_t b = data[i];
+        if (i < end && b == '\n') {
+            if (do_collect_nl) {
+                if (nl_written < newline_cap) {
+                    out_newline_offsets[nl_written++] = (uint64_t)i;
+                } else {
+                    truncated = 1;
+                }
+            }
+            nl_count++;
+        }
+
+        if (quote_mode != 0) {
+            q_ring[i % pattern_len] = (uint8_t)(in_q & 1ULL);
+            if (b == '\n') {
+                in_q = 0;
+                odd_bs = 0;
+            } else if (b == '\\') {
+                odd_bs = (in_q != 0) ? (odd_bs ^ 1ULL) : 0ULL;
+            } else if (b == '"') {
+                if (odd_bs == 0) in_q ^= 1ULL;
+                odd_bs = 0;
+            } else {
+                odd_bs = 0;
+            }
+        }
+
+        while (j > 0 && b != pattern[j]) {
+            j = lps[j - 1];
+        }
+        if (b == pattern[j]) {
+            j++;
+            if (j == pattern_len) {
+                const size_t ms = i + 1 - pattern_len;
+                if (ms >= start && ms < end) {
+                    int accept = 1;
+                    if (quote_mode != 0) {
+                        const uint8_t pre_in_q = q_ring[ms % pattern_len];
+                        accept = (data[ms] != '\n') &&
+                                 ((quote_mode == 2) ? (pre_in_q != 0) : (pre_in_q == 0));
+                    }
+                    if (accept) {
+                        if (do_collect_m) {
+                            if (m_written < match_cap) {
+                                out_match_offsets[m_written++] = (uint64_t)ms;
+                            } else {
+                                truncated = 1;
+                            }
+                        }
+                        m_count++;
+                    }
+                }
+                j = lps[j - 1];
+            }
+        }
+    }
+
+    free(q_ring);
+    free(lps);
+
+    out_res->newline_count = nl_count;
+    out_res->newlines_written = nl_written;
+    out_res->match_count = m_count;
+    out_res->matches_written = m_written;
+    out_res->truncated = truncated;
+    return 0;
+}
+
 static void jrip_neon_scan_phase1_slice(
     const uint8_t *data,
     size_t start,
@@ -111,6 +241,15 @@ static void jrip_neon_scan_phase1_slice(
     size_t match_cap,
     jrip_neon_result_t *out_res
 ) {
+    if (pattern_len >= 64u) {
+        if (jrip_kmp_scan_slice(
+                data, start, end, total_len, pattern, pattern_len, 0u,
+                collect_newlines, out_newline_offsets, newline_cap,
+                collect_matches, out_match_offsets, match_cap, out_res
+            ) == 0) {
+            return;
+        }
+    }
     uint64_t nl_count = 0;
     uint64_t nl_written = 0;
     uint64_t m_count = 0;
@@ -229,6 +368,7 @@ static void jrip_neon_scan_phase1_slice(
                 if (pos + pattern_len <= total_len) {
                     if (pattern_len <= 2 ||
                         (data[pos + last_off] == last_b &&
+                         data[pos + (pattern_len >> 1)] == pattern[pattern_len >> 1] &&
                          jrip_memeq_inline(data + pos + 1, pattern + 1, pattern_len - 2))) {
                         if (pattern_len != 2 || data[pos + 1] == last_b) {
                             if (do_collect_m) {
@@ -337,6 +477,7 @@ typedef struct __attribute__((aligned(128))) {
     uint32_t worker_idx;
 } JripMtSlot;
 
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mt_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_work_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_work_cv = PTHREAD_COND_INITIALIZER;
@@ -346,6 +487,41 @@ static uint32_t g_pool_threads = 0;   /* number of spawned background workers (s
 static uint32_t g_active_workers = 0;
 static uint32_t g_workers_done = 0;
 static JripMtSlot g_slots[JRIP_MAX_WORKERS];
+
+static void jrip_mt_atfork_prepare(void) {
+    pthread_mutex_lock(&g_mt_mutex);
+    pthread_mutex_lock(&g_work_mutex);
+}
+
+static void jrip_mt_atfork_parent(void) {
+    pthread_mutex_unlock(&g_work_mutex);
+    pthread_mutex_unlock(&g_mt_mutex);
+}
+
+static void jrip_mt_atfork_child(void) {
+    pthread_mutex_init(&g_mt_mutex, NULL);
+    pthread_mutex_init(&g_work_mutex, NULL);
+    pthread_cond_init(&g_work_cv, NULL);
+    pthread_cond_init(&g_done_cv, NULL);
+    g_pool_threads = 0;
+    g_active_workers = 0;
+    g_workers_done = 0;
+    g_generation = 0;
+    /* Do NOT call free() in child handler (async-signal-safe); simply drop stale pointers. */
+    for (uint32_t w = 0; w < JRIP_MAX_WORKERS; ++w) {
+        g_slots[w].nl_buf = NULL;
+        g_slots[w].nl_cap = 0;
+        g_slots[w].m_buf = NULL;
+        g_slots[w].m_cap = 0;
+        g_slots[w].mm_buf = NULL;
+        g_slots[w].mm_cap = 0;
+        g_slots[w].seen_gen = 0;
+    }
+}
+
+static void jrip_mt_register_atfork(void) {
+    pthread_atfork(jrip_mt_atfork_prepare, jrip_mt_atfork_parent, jrip_mt_atfork_child);
+}
 
 static int ensure_scratch_buf(uint64_t **buf, size_t *cap, size_t needed) {
     if (needed == 0) return 0;
@@ -524,6 +700,15 @@ static void jrip_neon_scan_phase2_slice(
     size_t match_cap,
     jrip_neon_result_t *out_res
 ) {
+    if (pattern_len >= 64u) {
+        if (jrip_kmp_scan_slice(
+                data, start, end, total_len, pattern, pattern_len, quote_mode,
+                collect_newlines, out_newline_offsets, newline_cap,
+                collect_matches, out_match_offsets, match_cap, out_res
+            ) == 0) {
+            return;
+        }
+    }
     uint64_t nl_count = 0;
     uint64_t nl_written = 0;
     uint64_t m_count = 0;
@@ -671,6 +856,7 @@ static void jrip_neon_scan_phase2_slice(
                     if (pos + pattern_len <= total_len) {
                         if (pattern_len <= 2 ||
                             (data[pos + last_off] == last_b &&
+                             data[pos + (pattern_len >> 1)] == pattern[pattern_len >> 1] &&
                              memcmp(data + pos + 1, pattern + 1, pattern_len - 2) == 0)) {
                             if (pattern_len != 2 || data[pos + 1] == last_b) {
                                 if (do_collect_m) {
@@ -1269,6 +1455,7 @@ static void jrip_neon_scan_mt_impl(
     const int do_collect_nl = (collect_newlines != 0 && out_newline_offsets != NULL && newline_cap > 0);
     const int do_collect_m = (collect_matches != 0 && out_match_offsets != NULL && match_cap > 0);
 
+    pthread_once(&g_atfork_once, jrip_mt_register_atfork);
     pthread_mutex_lock(&g_mt_mutex);
 
     /* Ensure num_threads - 1 persistent worker threads are spawned. */
@@ -1609,6 +1796,7 @@ void jrip_neon_scan_multi_mt(
     const int do_collect_nl = (collect_newlines != 0 && out_newline_offsets != NULL && newline_cap > 0);
     const int do_collect_m = (collect_matches != 0 && out_matches != NULL && match_cap > 0);
 
+    pthread_once(&g_atfork_once, jrip_mt_register_atfork);
     pthread_mutex_lock(&g_mt_mutex);
 
     uint32_t needed_workers = num_threads - 1;
@@ -2136,6 +2324,7 @@ void jrip_neon_index_stage1_mt(
     const int do_collect_s = (collect_offsets != 0 && out_structural_offsets != NULL && structural_cap > 0);
     const int do_collect_nl = (collect_offsets != 0 && out_newline_offsets != NULL && newline_cap > 0);
 
+    pthread_once(&g_atfork_once, jrip_mt_register_atfork);
     pthread_mutex_lock(&g_mt_mutex);
 
     uint32_t needed_workers = num_threads - 1;

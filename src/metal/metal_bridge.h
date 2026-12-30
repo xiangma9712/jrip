@@ -25,6 +25,12 @@ typedef struct jrip_metal_result {
 #define JRIP_METAL_MAX_BYTES ((size_t)0xFFFF0000u)
 
 /**
+ * Maximum single-pattern length dispatched to Metal GPU to avoid O(N*M) watchdog stalls.
+ * Longer patterns return -5 so `.auto` falls back to linear-time KMP on CPU.
+ */
+#define JRIP_METAL_MAX_PATTERN_BYTES ((size_t)4096u)
+
+/**
  * Initialize singleton Metal device, command queue, and compiled compute pipeline
  * from the embedded MSL source string. Thread-safe and idempotent.
  * Returns 0 on success, -1 if unavailable/compile failed, -2 on allocation failure.

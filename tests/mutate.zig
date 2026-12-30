@@ -89,6 +89,12 @@ const mutants = [_]Mutant{
         .target = "    /* ---- SIMD-group aggregated newline counting & offset output ---- */\n    const uint32_t sg_nl_total = simd_sum(local_nl);\n    const uint32_t sg_nl_prefix = simd_prefix_exclusive_sum(local_nl);\n\n    uint32_t sg_nl_base = 0u;",
         .replacement = "    /* ---- SIMD-group aggregated newline counting & offset output ---- */\n    const uint32_t sg_nl_total = simd_sum(local_nl & 0u);\n    const uint32_t sg_nl_prefix = simd_prefix_exclusive_sum(local_nl);\n\n    uint32_t sg_nl_base = 0u;",
     },
+    .{
+        .name = "metal_pattern_cap_drop",
+        .path = "src/metal/metal_bridge.m",
+        .target = "    if (pattern_len > JRIP_METAL_MAX_PATTERN_BYTES) {\n        return -5;\n    }",
+        .replacement = "    if (pattern_len > (size_t)UINT32_MAX) {\n        return -5;\n    }",
+    },
     // --- Portable SIMD & Quote-State monoid ---
     .{
         .name = "simd_portable_drop_nl_count",

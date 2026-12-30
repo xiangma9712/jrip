@@ -951,3 +951,78 @@ test "Regression: Phase 2 newline pattern excluded from quote filter & MT stage1
     try std.testing.expectEqual(@as(u64, total / line.len), idx_st.newline_count);
     try std.testing.expectEqual(idx_st.structural_count, idx_st.structurals_written);
 }
+
+test "Regression: O(N+M) KMP long-pattern DoS parity and Metal max_gpu_pattern_bytes cap" {
+    const dispatcher = @import("dispatcher.zig");
+    const gpa = std.testing.allocator;
+    const metal_ok = build_options.enable_metal and metal.isAvailable();
+
+    // 1. Adversarial `"a"*N` corpus with long patterns (triggers KMP path >= 64B on CPU NEON).
+    const n: usize = 65_536;
+    const arena_len = types.alignUp(n, types.apple_page_size);
+    var arena_buf = try batch.BatchArena.init(gpa, arena_len);
+    defer arena_buf.deinit();
+    const buf = arena_buf.buf[0..n];
+    @memset(buf, 'a');
+    buf[1000] = '"';
+    buf[1001] = '\n';
+    buf[1002] = '"';
+    buf[12_345] = 'X';
+    buf[40_000] = 'b';
+    buf[40_001] = '"';
+
+    const p1 = try gpa.alloc(u8, 2001);
+    defer gpa.free(p1);
+    @memset(p1[0..2000], 'a');
+    p1[2000] = 'b';
+
+    const p2 = try gpa.alloc(u8, 2001);
+    defer gpa.free(p2);
+    @memset(p2, 'a');
+    p2[1000] = 'X';
+
+    var m_ref: [16]u64 = undefined;
+    var m_got: [16]u64 = undefined;
+    for ([_][]const u8{ p1, p2 }) |pat| {
+        for ([_]types.QuoteMode{ .any, .outside_string, .inside_string }) |qm| {
+            const opts = types.ScanOptions{
+                .quote_mode = qm,
+                .pattern = pat,
+                .collect_newlines = false,
+                .collect_matches = true,
+            };
+            const ref = scalar.scan(buf, opts, .{ .match_offsets = &m_ref });
+            const got = try simd.scanNeon(gpa, buf, opts, .{ .match_offsets = &m_got });
+            try std.testing.expectEqual(ref.match_count, got.match_count);
+            try std.testing.expectEqual(ref.newline_count, got.newline_count);
+            try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref.matches_written)], m_got[0..@intCast(got.matches_written)]);
+        }
+    }
+
+    // 2. Pattern longer than metal.max_gpu_pattern_bytes (4096): Metal rejects with MetalInputTooLarge,
+    //    while .auto falls back cleanly to CPU KMP and returns exact matches.
+    const huge_pat = try gpa.alloc(u8, metal.max_gpu_pattern_bytes + 1);
+    defer gpa.free(huge_pat);
+    @memset(huge_pat, 'a');
+    huge_pat[2000] = 'b';
+
+    if (metal_ok) {
+        try std.testing.expectError(error.MetalInputTooLarge, metal.scan(buf, arena_len, .{
+            .engine = .metal,
+            .quote_mode = .any,
+            .pattern = huge_pat,
+            .collect_newlines = false,
+            .collect_matches = false,
+        }, .{}));
+    }
+    const auto_ref = scalar.scan(buf, .{ .quote_mode = .any, .pattern = huge_pat, .collect_matches = true }, .{ .match_offsets = &m_ref });
+    const auto_got = try dispatcher.scanBuffer(gpa, buf, arena_len, .{
+        .engine = .auto,
+        .quote_mode = .any,
+        .pattern = huge_pat,
+        .gpu_threshold_bytes = 1,
+        .collect_matches = true,
+    }, .{ .match_offsets = &m_got });
+    try std.testing.expectEqual(auto_ref.match_count, auto_got.match_count);
+    try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(auto_ref.matches_written)], m_got[0..@intCast(auto_got.matches_written)]);
+}

@@ -29,7 +29,7 @@ jobs:
           key: zig-linux-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'tests/**') }}
           restore-keys: zig-linux-
       - name: Check formatting
-        run: zig fmt --check src build.zig
+        run: zig fmt --check src tests/mutate.zig build.zig
       - name: Test (Debug, -Werror)
         run: zig build test -Dwerror=true --summary all
       - name: Test (ReleaseSafe, -Werror)
@@ -57,7 +57,7 @@ jobs:
           key: zig-macos-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'tests/**') }}
           restore-keys: zig-macos-
       - name: Check formatting
-        run: zig fmt --check src build.zig
+        run: zig fmt --check src tests/mutate.zig build.zig
       - name: Compile Metal shader offline (MSL syntax & warnings gate)
         run: xcrun -sdk macosx metal -Wall -c src/metal/kernels.metal -o /tmp/kernels.air && rm -f /tmp/kernels.air
       - name: Test (Debug — includes formal proofs, std.json oracle fuzzing & C11 ABI)

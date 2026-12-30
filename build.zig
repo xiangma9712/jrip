@@ -269,4 +269,20 @@ pub fn build(b: *std.Build) void {
         run_san.addFileArg(out_bin);
         sanitize_step.dependOn(&run_san.step);
     }
+
+    // Pure-Zig mutation testing runner (`zig build mutate` or `zig build mutate -- <filter>`).
+    const mutate_exe = b.addExecutable(.{
+        .name = "mutate_runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mutate.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const run_mutate = b.addRunArtifact(mutate_exe);
+    run_mutate.addArg(b.graph.zig_exe);
+    run_mutate.setCwd(b.path("."));
+    run_mutate.addPassthruArgs();
+    const mutate_step = b.step("mutate", "Run pure-Zig mutation testing suite (18 mutants)");
+    mutate_step.dependOn(&run_mutate.step);
 }

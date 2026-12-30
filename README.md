@@ -9,8 +9,6 @@
 
 `jrip` skips runtime GCs, DOM allocations, and full JSON deserialization. It runs directly over `16 KiB` page-aligned `mmap` buffers in Unified Memory—reaching **56–58 GB/s** on 4 P-cores (out of `68.25 GB/s` nominal DRAM on a Base Apple M1) with bit-for-bit verification against a sequential oracle.
 
-> Looking for the coding-agent log analyzer built on `jrip`? See **[`agentlog`](https://github.com/xiangma9712/agentlog)**.
-
 ## Quickstart (Apple Silicon macOS)
 
 ```bash
@@ -25,6 +23,12 @@ zig build -Doptimize=ReleaseFast
 
 # Run unit tests, formal proofs, differential fuzzing & C11 ABI test
 zig build test --summary all
+
+# Run ASan+UBSan and TSan across 1.125 MiB NEON-MT, Metal & C11 ABI (macOS)
+zig build sanitize -Dwerror=true --summary all
+
+# Run the pure-Zig mutation testing suite (27 mutants, zero Python dependency)
+zig build mutate
 
 ./zig-out/bin/jrip info
 ```
@@ -104,12 +108,12 @@ Measured on **Apple M1 Base** (4 P-core + 4 E-core, 8 GiB UMA, `68.25 GB/s` nomi
 | Command | p50 (GB/s) | p50 (ms) | Task |
 |---|---:|---:|---|
 | **`jrip count -E neon-mt`** | **4.95** | **13.561** | Raw substring + newline count (4 P-cores) |
-| `rg -F -c` (default) | 3.81 | 17.642 | Matching-line count |
+| `rg -F -c` (single file = 1 thread) | 3.81 | 17.642 | Matching-line count |
 | `rg -j1 -F -c` (1 thread) | 3.77 | 17.803 | Matching-line count |
 | `jrip count -E neon` | 3.63 | 18.493 | Raw substring + newline count (1 thread) |
-| `jq -c 'select(.usage.input_tokens != null)' \| wc -l` | 0.17 | 387.794 | Full JSON parse + filter + pipe (different task) |
+| `jq -c 'select(.usage.input_tokens != null)' \| wc -l` | 0.17 | 387.794 | Full JSON parse + filter + pipe (different workload) |
 
-*(Cold-Mapping `DO_PURGE=0` warm UBC soft-faults: `neon-mt` `23.15 GB/s` / `2.90 ms`. True NVMe cold reads require `DO_PURGE=1` with passwordless `sudo purge`.)*
+*(Note: `rg` runs single-threaded on a single file; `jq` performs full JSON parsing and re-serialization rather than raw byte scanning, so it is shown solely as a reference point. Cold-Mapping `DO_PURGE=0` warm UBC soft-faults: `neon-mt` `23.15 GB/s` / `2.90 ms`. True NVMe cold reads require `DO_PURGE=1` with passwordless `sudo purge`.)*
 
 ## Architecture at a Glance
 
@@ -148,19 +152,26 @@ See [include/jrip.h](include/jrip.h) for `jrip_scan_file`, `jrip_scan_multi`, `j
 
 ## Quality Assurance & Verification
 
-Every `zig build test` (run across `Debug`, `ReleaseSafe`, and `ReleaseFast` in CI, plus offline `xcrun -sdk macosx metal -Wall` MSL gate) executes:
+Every `zig build test` (run across `Debug`, `ReleaseSafe`, and `ReleaseFast` with `-Dwerror=true` in CI, plus offline `xcrun -sdk macosx metal -Wall` MSL gate) executes **27/27 tests + C11 ABI integration tests**:
 1. **Finite Monoid Closure & Associativity Proof** for the 4-state `ChunkTransition` table (BFS closure + exhaustive `(a, b, c)` triple proof).
 2. **Exhaustive 256-Byte Proof** of the exported production `jrip_stage1_lo_cls` / `jrip_stage1_hi_cls` tables and live `jrip_neon_index_stage1` execution on all 256 single-byte and 2-byte inputs.
 3. **Exhaustive Carry-Free SWAR Proof** for `swar_eq_exact` (all 256×256 byte/target pairs) and `pack4_msb` (all 16 MSB patterns).
-4. **Bijective 64-Byte Boundary Matrix** for `find_escaped_64` (single `\` hitting every residue `0..63 mod 64`, consecutive runs `1..66` straddling 64B boundaries).
-5. **Differential Fuzzing** (250+ deterministic adversarial JSONL corpora including exact boundary lengths `0..4097`, `\n`-prefixed patterns, `1.125 MiB` >256-chunk Metal & `neon-mt` corpora, multi-pattern 2-byte / `ufc > 8` / spill branches, and stale worker `nl_buf` regression) verified bit-for-bit across `scalar`, `simd`, `neon`, `neon-mt`, and `metal`.
-6. **Pure C11 ABI Integration Test** (`tests/c_abi_test.c`, compiled with `-std=c11 -Wall -Wextra -Werror`, `_Static_assert` layout checks, invalid-arg checks, `mmap` zero-copy + eviction, and 4-thread concurrency).
+4. **Bijective 64-Byte Boundary Matrix** for `find_escaped_64` (fixed `192B` stride with `seen_mod64 == ~0` proving all 64 even and odd residues `0..63 mod 64`, plus runs `1..66` straddling 64B boundaries across `scalar`, `neon`, `neon-mt`, and `metal`).
+5. **Differential, Truncation & `std.json` Oracle Fuzzing** (250+ deterministic adversarial JSONL corpora including `1.125 MiB` >256-chunk Metal & `neon-mt` multi-pattern/Stage 1/truncation tests, `O(N+M)` KMP long-pattern DoS parity + `4096B` Metal pattern cap, and `std.json` oracle fuzzing over escaped keys, floats, empty containers, CRLF, and `>512 KiB` `.neon_mt`).
+6. **Pure C11 ABI & Safety Verification** (`tests/c_abi_test.c` with `-std=c11 -Wall -Wextra -Werror`, `_Static_assert` layout checks, edge/error-path checks, `1.125 MiB` `mmap` zero-copy + concurrent cache eviction, and `fork()` safety after live MT pool via `pthread_atfork`).
+7. **Sanitizers (`zig build sanitize`)**: ASan+UBSan and TSan run against a Zig-only static library (`libjrip_san_zig.a`) + system-Clang-instrumented `neon_arm64.c`, `metal_bridge.m`, and `tests/c_abi_test.c` covering `1.125 MiB` MT/Metal execution.
+8. **Pure-Zig Mutation Testing (`zig build mutate`)**: **27/27 semantic mutants killed (100.0%, `test=27, timeout=0, build=0`)** across NEON, Metal MSL, portable SIMD, `quote_state`, `StructuralCursor`, CLI, and C ABI. Zero Python dependency.
+
+## Feedback & Policy
+
+**GitHub Discussions are welcome** for questions, benchmark reports on other Apple Silicon chips, and ideas. **Issues and Pull Requests are not accepted**—this project is MIT-licensed, so feel free to fork it for your own changes. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for details.
 
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — System architecture, algorithms & performance cliffs
 - [docs/benchmarks.md](docs/benchmarks.md) — Full Apple M1 benchmark report & methodology
-- [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor & testing guide
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Policy & local verification guide
+- [SECURITY.md](SECURITY.md) — Security vulnerability reporting policy
 - [CHANGELOG.md](CHANGELOG.md) — Release notes
 
 ## License

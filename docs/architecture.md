@@ -2,13 +2,12 @@
 
 `jrip` is engineered around the physical memory and compute characteristics of **Apple Silicon (macOS ARM64)**—zero runtime GC, zero DOM allocations, and Filter-First scanning directly over `16 KiB` page-aligned Unified Memory.
 
-## 1. Two-Layer Separation
+## 1. Library & CLI Structure
 
-- **Lower Layer (`jrip` Core OSS — this repository)**:
-  - Zero-copy `mmap` structured byte scanner (`src/root.zig`, `libjrip.a`, `include/jrip.h`)
-- **Generic JSONL CLI** (`jrip <pattern>`, `count`, `extract`, `completions`, `info`, `bench`, `gen`)
-- **Upper Layer ([`agentlog`](https://github.com/xiangma9712/agentlog))**:
-  - Coding-agent JSONL session profiler, token/cache/tool/latency analyzer, and secret auditor built on `jrip`.
+- **Core Library (`src/root.zig`, `libjrip.a`, `include/jrip.h`)**:
+  - Zero-copy `16 KiB`-aligned `mmap` structured byte scanner exposed as both a native Zig 0.17.1 module and a C11 static library.
+- **Generic JSONL CLI (`src/main.zig`)**:
+  - Standalone Mach-O binary (`jrip <pattern>`, `count`, `extract`, `completions`, `info`, `bench`, `gen`).
 
 ## 2. Unified Memory Zero-Copy Pipeline (`16 KiB` Page Alignment)
 

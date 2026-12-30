@@ -2,17 +2,33 @@
 
 All notable changes to `jrip` are documented here.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-30
 
 ### Changed
 - **ripgrep-style CLI UX**: Default invocation is now `jrip <pattern> [files... | -]`, printing matching JSONL lines (with TTY bold-red highlighting, `NO_COLOR`-aware, and raw pipe-safe output when piped). Removed internal `Phase 1`/`Phase 2`/`Stage 1` terminology from user-facing help, docs, and public C ABI (`jrip_index_structure`, `jrip_index_options_t`, `jrip_index_stats_t`).
 - Added `--in-strings` / `--outside-strings`, repeatable `-e`/`--pattern` (up to 32 rules), `-c`/`--count`, `-o`/`--offsets`, `-m`/`--max-count`, `--color`, `-H`/`--with-filename`, `--no-filename`, `--stats` (stderr), and `--flag=value` parsing across all commands.
 - Removed legacy `scan` subcommand alias and `--lines` flag (pre-public release).
+- Policy update: GitHub Discussions are welcome; Issues and Pull Requests are not accepted. Added `SECURITY.md`.
 
 ### Added
 - `jrip extract <path>` subcommand powered by the nesting-aware structural indexer (dotted path traversal, repeatable `-f`/`--field`, `-u`/`--unescape`, `--json`).
 - `jrip completions <zsh|bash|fish>` shell completion generator.
 - `LineSpan` and `extractEnclosingLineSpan` helpers in `src/types.zig`.
+- Type-safe `ValueKind` / `Value` API (`RecordView.findValue`, `ArrayView.nextValue`), `isValidJsonNumber`, strict RFC 8259 4-hex-digit `\uXXXX` parsing, UTF-16 surrogate pair decoding (rejecting lone surrogates), and bracket-type matching (`[1}` / `{1]` rejection) in `src/structural.zig`.
+- Strict linear-time **O(N+M) KMP** fallback (`pattern_len >= 64`) in `src/simd/neon_arm64.c`, `JRIP_METAL_MAX_PATTERN_BYTES` (`4096B`) GPU dispatch cap with `.auto` CPU fallback, and interior midpoint byte checks in NEON and Metal kernels.
+- `zig build sanitize` (ASan+UBSan & TSan over `libjrip_san_zig.a` + `neon_arm64.c` + `metal_bridge.m` + `tests/c_abi_test.c` with `1.125 MiB` MT/Metal/eviction stress) and optional `-Dwerror` flag in `build.zig`.
+- Pure-Zig mutation testing runner (`tests/mutate.zig` -> `zig build mutate`, `--check` CI gate, **27/27 semantic mutants killed = 100.0%**, zero Python dependency).
+- `std.json` oracle differential fuzzing (including escaped keys, floats, empty containers, CRLF, and `>512 KiB` `.neon_mt`), bijective all-64-residue Proof 4, MT/Metal truncation differential fuzzing, and `fork()` safety tests.
+
+### Fixed
+- Fixed `cmdSearch` infinite loop on CRLF `\r` / `\n` matches (`lineEndIncludingNewline` + termination assert).
+- Fixed `extract --json` type erasure and invalid JSON emission for stringified scalars or invalid numeric tokens.
+- Fixed `cmdBench` / `cmdBenchMulti` / `cmdBenchStructural` to verify every iteration and return non-zero on `MISMATCH`.
+- Fixed Metal `commandBuffer` / `computeCommandEncoder` `nil` handling and strict `MTLCommandBufferStatusCompleted` check (preventing silent `JRIP_OK` on GPU failure).
+- Fixed Metal `rc == -2` error mapping (`error.OutOfMemory` / `JRIP_ERR_OOM`) and `scanBuffer` fallback `elapsed_ns` timing.
+- Added `pthread_atfork` handlers in `src/simd/neon_arm64.c` to prevent deadlocks when host processes call `fork()` after MT workers spawn.
+- Added `__builtin_mul_overflow` guards, overflow-safe `compute_init_mt_cap`, and `release_oversized_scratch` in `src/simd/neon_arm64.c`.
+- Fixed `tests/c_abi_test.c` `num_patterns = 33` test to pass real 33-element arrays and added full edge/error-path coverage.
 
 ## [0.1.0] - 2026-12-29
 

@@ -154,7 +154,7 @@ static void *worker_fn(void *arg) {
 }
 
 int main(void) {
-    CHECK(strcmp(jrip_version(), "0.1.0") == 0);
+    CHECK(strcmp(jrip_version(), "0.2.0") == 0);
     CHECK(jrip_pcore_count() >= 1u);
     CHECK(strcmp(jrip_strerror(JRIP_OK), "ok") == 0);
     CHECK(strcmp(jrip_strerror(JRIP_ERR_INVALID_ARG), "invalid argument") == 0);

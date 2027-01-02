@@ -36,8 +36,21 @@ jobs:
         run: zig build test -Dwerror=true --summary all
       - name: Test (ReleaseSafe, -Werror)
         run: zig build test -Doptimize=ReleaseSafe -Dwerror=true --summary all
+      - name: Test (ReleaseFast, -Werror)
+        run: zig build test -Doptimize=ReleaseFast -Dwerror=true --summary all
+      - name: Sanitizer Suite (ASan+UBSan & TSan)
+        run: zig build sanitize -Dwerror=true --summary all
       - name: Build (ReleaseFast, -Werror)
         run: zig build -Doptimize=ReleaseFast -Dwerror=true
+      - name: CLI Smoke Check
+        run: |
+          ./zig-out/bin/jrip --version
+          ./zig-out/bin/jrip info
+          ./zig-out/bin/jrip completions zsh >/dev/null
+          ./zig-out/bin/jrip completions bash >/dev/null
+          ./zig-out/bin/jrip completions fish >/dev/null
+          printf '{"usage":{"input_tokens":42},"msg":"sk-proj-AAA"}\n' | ./zig-out/bin/jrip '"input_tokens"' --outside-strings | grep -q '"input_tokens":42'
+          printf '{"usage":{"input_tokens":42},"msg":"sk-proj-AAA"}\n' | ./zig-out/bin/jrip extract usage.input_tokens | grep -q '^42$'
       - name: Cross-compile aarch64-macos (NEON)
         run: zig build -Dtarget=aarch64-macos -Dneon=true -Dmetal=false -Doptimize=ReleaseFast -Dwerror=true
       - name: Cross-compile aarch64-linux-gnu (NEON)

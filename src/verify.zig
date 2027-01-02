@@ -822,13 +822,19 @@ test "std.json Oracle Differential Fuzzing: StructuralCursor matches std.json on
                 try std.testing.expectEqual(structural.ValueKind.string, tag_val.kind);
                 try std.testing.expectEqualStrings(obj.get("tag").?.string, tag_val.raw);
 
-                // Floats, exponents, empty containers
+                // Floats, exponents, empty containers (exact IEEE-754 bit parity incl. -0.0 sign bit)
                 const f_val = rec.findValue("f").?;
                 try std.testing.expectEqual(structural.ValueKind.number, f_val.kind);
                 try std.testing.expect(structural.isValidJsonNumber(f_val.raw));
+                const f_got: f64 = try std.fmt.parseFloat(f64, f_val.raw);
+                const f_exp: f64 = obj.get("f").?.float;
+                try std.testing.expectEqual(@as(u64, @bitCast(f_exp)), @as(u64, @bitCast(f_got)));
                 const e_val = rec.findValue("e").?;
                 try std.testing.expectEqual(structural.ValueKind.number, e_val.kind);
                 try std.testing.expect(structural.isValidJsonNumber(e_val.raw));
+                const e_got: f64 = try std.fmt.parseFloat(f64, e_val.raw);
+                const e_exp: f64 = obj.get("e").?.float;
+                try std.testing.expectEqual(@as(u64, @bitCast(e_exp)), @as(u64, @bitCast(e_got)));
                 try std.testing.expectEqualStrings("{}", rec.findValue("empty_obj").?.raw);
                 try std.testing.expectEqualStrings("[]", rec.findValue("empty_arr").?.raw);
 
@@ -1025,4 +1031,66 @@ test "Regression: O(N+M) KMP long-pattern DoS parity and Metal max_gpu_pattern_b
     }, .{ .match_offsets = &m_got });
     try std.testing.expectEqual(auto_ref.match_count, auto_got.match_count);
     try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(auto_ref.matches_written)], m_got[0..@intCast(auto_got.matches_written)]);
+
+    // 3. Exact Metal pattern_len == max_gpu_pattern_bytes (4096) parity in .any and .outside_string
+    if (metal_ok) {
+        const cap_pat = try gpa.alloc(u8, metal.max_gpu_pattern_bytes);
+        defer gpa.free(cap_pat);
+        @memset(cap_pat, 'a');
+        cap_pat[2048] = 'Q';
+        buf[20_000 + 2048] = 'Q';
+        for ([_]types.QuoteMode{ .any, .outside_string }) |qm| {
+            const opts_cap = types.ScanOptions{
+                .engine = .metal,
+                .quote_mode = qm,
+                .pattern = cap_pat,
+                .collect_newlines = false,
+                .collect_matches = true,
+                .sort_gpu_offsets = true,
+            };
+            const ref_cap = scalar.scan(buf, opts_cap, .{ .match_offsets = &m_ref });
+            const gpu_cap = try metal.scan(buf, arena_len, opts_cap, .{ .match_offsets = &m_got });
+            try std.testing.expectEqual(ref_cap.match_count, gpu_cap.match_count);
+            try std.testing.expectEqual(ref_cap.newline_count, gpu_cap.newline_count);
+            try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref_cap.matches_written)], m_got[0..@intCast(gpu_cap.matches_written)]);
+        }
+    }
+
+    // 4. >= 1 MiB scanNeonMt KMP cross-slice-boundary parity in .any / .outside_string / .inside_string
+    const mt_len: usize = 1_152 * 1024;
+    const mt_buf = try gpa.alloc(u8, mt_len);
+    defer gpa.free(mt_buf);
+    @memset(mt_buf, 'a');
+    // Place quotes and newlines around slice boundaries so all quote modes are exercised.
+    const pcores: usize = @max(@as(usize, simd.pcoreCount()), 1);
+    const slice_sz: usize = mt_len / pcores;
+    const mt_pat = try gpa.alloc(u8, 2001);
+    defer gpa.free(mt_pat);
+    @memset(mt_pat, 'a');
+    mt_pat[0] = 'S';
+    mt_pat[1000] = 'M';
+    mt_pat[2000] = 'E';
+    // Match strictly crossing the first worker boundary (when pcores > 1) and one inside quotes.
+    const cross_off = if (pcores > 1 and slice_sz > 500) slice_sz - 500 else 10_000;
+    @memcpy(mt_buf[cross_off .. cross_off + mt_pat.len], mt_pat);
+    const q_start = 4096;
+    mt_buf[q_start] = '"';
+    @memcpy(mt_buf[q_start + 1 .. q_start + 1 + mt_pat.len], mt_pat);
+    mt_buf[q_start + 1 + mt_pat.len] = '"';
+    mt_buf[q_start + 2 + mt_pat.len] = '\n';
+
+    for ([_]types.QuoteMode{ .any, .outside_string, .inside_string }) |qm| {
+        const opts_mt = types.ScanOptions{
+            .engine = .neon_mt,
+            .quote_mode = qm,
+            .pattern = mt_pat,
+            .collect_newlines = false,
+            .collect_matches = true,
+        };
+        const ref_mt = scalar.scan(mt_buf, opts_mt, .{ .match_offsets = &m_ref });
+        const got_mt = try simd.scanNeonMt(gpa, mt_buf, opts_mt, .{ .match_offsets = &m_got });
+        try std.testing.expectEqual(ref_mt.match_count, got_mt.match_count);
+        try std.testing.expectEqual(ref_mt.newline_count, got_mt.newline_count);
+        try std.testing.expectEqualSlices(u64, m_ref[0..@intCast(ref_mt.matches_written)], m_got[0..@intCast(got_mt.matches_written)]);
+    }
 }

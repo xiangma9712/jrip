@@ -58,6 +58,8 @@ static id<MTLComputePipelineState> g_quote_prefix_pipeline = nil;
 static id<MTLComputePipelineState> g_phase2_pipeline = nil;
 static id<MTLComputePipelineState> g_multi_phase1_pipeline = nil;
 static pthread_mutex_t g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_metal_atfork_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_in_forked_child = 0;
 static id<MTLBuffer> g_stats_buf = nil;
 static id<MTLBuffer> g_multi_stats_buf = nil;
 static id<MTLBuffer> g_multi_pat_buf = nil;
@@ -79,6 +81,28 @@ static uint64_t g_cache_clock = 0;
 static char g_device_name[128] = "unavailable";
 static int g_initialized = 0;
 static _Atomic int g_ready = 0;
+
+static void metal_atfork_prepare(void) {
+    if (atomic_load_explicit(&g_in_forked_child, memory_order_relaxed) != 0) return;
+    pthread_mutex_lock(&g_pool_mutex);
+}
+
+static void metal_atfork_parent(void) {
+    if (atomic_load_explicit(&g_in_forked_child, memory_order_relaxed) != 0) return;
+    pthread_mutex_unlock(&g_pool_mutex);
+}
+
+static void metal_atfork_child(void) {
+    /* Async-signal-safe only: reset mutex and mark Metal permanently disabled in forked child.
+     * Never call ObjC/ARC or free() after fork(). */
+    pthread_mutex_init(&g_pool_mutex, NULL);
+    atomic_store_explicit(&g_in_forked_child, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_ready, 0, memory_order_relaxed);
+}
+
+static void metal_register_atfork(void) {
+    pthread_atfork(metal_atfork_prepare, metal_atfork_parent, metal_atfork_child);
+}
 
 static void evict_overlapping_locked(const void *data, size_t mapped_len) {
     if (data == NULL) return;
@@ -105,10 +129,14 @@ static void evict_overlapping_locked(const void *data, size_t mapped_len) {
 }
 
 int jrip_metal_init(const char *msl_source, size_t msl_len) {
+    if (atomic_load_explicit(&g_in_forked_child, memory_order_acquire) != 0) {
+        return -1;
+    }
     if (atomic_load_explicit(&g_ready, memory_order_acquire) != 0) {
         return 0;
     }
 
+    pthread_once(&g_metal_atfork_once, metal_register_atfork);
     pthread_mutex_lock(&g_pool_mutex);
     if (atomic_load_explicit(&g_ready, memory_order_relaxed) != 0) {
         pthread_mutex_unlock(&g_pool_mutex);
@@ -244,6 +272,8 @@ const char *jrip_metal_bridge_device_name(void) {
 
 void jrip_metal_evict_buffer(const void *data, size_t mapped_len) {
     if (data == NULL) return;
+    if (atomic_load_explicit(&g_in_forked_child, memory_order_acquire) != 0) return;
+    pthread_once(&g_metal_atfork_once, metal_register_atfork);
     pthread_mutex_lock(&g_pool_mutex);
     evict_overlapping_locked(data, mapped_len);
     pthread_mutex_unlock(&g_pool_mutex);
@@ -267,6 +297,8 @@ static void release_oversized_metal_scratch_locked(void) {
 }
 
 void jrip_metal_bridge_clear_cache(void) {
+    if (atomic_load_explicit(&g_in_forked_child, memory_order_acquire) != 0) return;
+    pthread_once(&g_metal_atfork_once, metal_register_atfork);
     pthread_mutex_lock(&g_pool_mutex);
     for (int i = 0; i < JRIP_INPUT_CACHE_SLOTS; ++i) {
         g_cache_bufs[i] = nil;

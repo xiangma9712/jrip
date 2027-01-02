@@ -142,9 +142,17 @@ if [[ "$DO_PURGE" == "1" ]] && command -v purge >/dev/null 2>&1; then
     echo "| Engine | Elapsed (ms) | Throughput (GB/s) |"
     echo "|---|---:|---:|"
     for eng in neon neon-mt metal; do
-      sudo -n purge 2>/dev/null || true
-      line=$("$JRIP" count --cold --engine "$eng" --pattern "$PATTERN" "$TARGET_FILE" 2>/dev/null || echo "failed")
-      echo "| \`$eng\` | — | \`$line\` |"
+      if ! sudo -n purge 2>/dev/null; then
+        echo "> WARNING: \`sudo -n purge\` failed before \`$eng\` run."
+      fi
+      line=$("$JRIP" count --cold --engine "$eng" --pattern "$PATTERN" "$TARGET_FILE" 2>/dev/null || echo "")
+      if [[ -z "$line" ]]; then
+        echo "| \`$eng\` | failed | failed |"
+      else
+        ms=$(printf '%s\n' "$line" | awk '{for (i=1;i<=NF;i++) if ($i ~ /^elapsed=/) {sub(/^elapsed=/,"",$i); sub(/ms$/,"",$i); print $i; exit}}')
+        gbs=$(printf '%s\n' "$line" | awk '{for (i=1;i<=NF;i++) if ($i ~ /^throughput=/) {sub(/^throughput=/,"",$i); print $i; exit}}')
+        echo "| \`$eng\` | ${ms:-—} | ${gbs:-—} |"
+      fi
     done
   fi
 else

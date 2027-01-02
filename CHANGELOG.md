@@ -2,6 +2,28 @@
 
 All notable changes to `jrip` are documented here.
 
+## [0.2.1] - 2027-01-02
+
+### Added
+- `jrip_shutdown()` C ABI API to cleanly join the MT worker pool and release Metal cache/scratch buffers (with safe post-shutdown reuse).
+- Fatal UBSan (`-fno-sanitize-recover=undefined`) in `zig build sanitize`, release matrix validation, and prerelease detection in `release.yml`.
+- Linux CI parity (`ReleaseFast` tests, `zig build sanitize`, and basic CLI smoke check in `linux-test`).
+- Expanded verification coverage: `>= 1 MiB` `scanNeonMt` KMP cross-boundary parity, exact `metal.max_gpu_pattern_bytes` (`4096`) parity, exact IEEE-754 bit parity (including `-0.0`) against `std.json`, `jrip_scan_file` error-mapping tests (directory, overlong path, FIFO), and post-fork `jrip_shutdown()` verification.
+
+### Changed
+- `cmdExtract` now streams in 4 MiB chunks with `-m`/`--max-count` early exit, and `cmdSearch` follows `rg`-style exit codes (`0` match, `1` no match, `2` error).
+- Shell completions now list only supported `extract -E` engines (`auto scalar neon neon-mt`) across zsh/bash/fish, scope bash `-E`/`--engine` completion by subcommand, and include `-V`/`--version` in zsh's default fallback.
+- `benchmarks/bench_macos.sh` `DO_PURGE=1` mode parses `elapsed=` and `throughput=` cleanly into Markdown columns and warns if `sudo -n purge` fails mid-loop.
+
+### Fixed
+- **C ABI error mapping**: `jrip_scan_file` now forwards `MappedFile.open` errors through `mapError(err)` instead of collapsing them to `JRIP_ERR_IO`.
+- **FIFO hang prevention**: `MappedFile.open` now opens with `O_NONBLOCK` so non-regular FIFOs fail immediately with `error.NotRegularFile` (`JRIP_ERR_INVALID_ARG`).
+- **Metal post-fork safety**: Added async-signal-safe `pthread_atfork` handlers and forked-child guards around `g_pool_mutex` in `src/metal/metal_bridge.m` so post-fork `jrip_shutdown()` and scans never deadlock or touch ObjC/Metal state.
+- **Metal midpoint prefilters**: Placed midpoint byte checks in the `jrip_scan_phase1` hot 16-byte loop and `jrip_scan_phase2` tail loop.
+- **NEON KMP & multi-pattern guards**: Added `__builtin_mul_overflow` and `pattern_len > total_len - start` short-circuit (preserving newline counting) in `jrip_kmp_scan_slice`, overflow-safe bounds checks in `jrip_neon_multi_scalar_range`, and midpoint byte checks in multi-pattern matching.
+- **`ArrayView.nextValue` bounds**: Guarded `prev_delim_off + 1 < off` and bounded `readScalarAtBounded` to `off` instead of `line_end` so malformed trailing bytes after `]` never fabricate phantom elements.
+- **`BatchArena.synthetic_newlines`**, `Stage1Options.collect_newlines`, `isHelp` flag handling, `ReportedError` dedup, `--` separator support in `bench`/`gen`, Metal init retry/`maxBufferLength`/>16 MiB scratch release, and cold `noinline` fallback separation.
+
 ## [0.2.0] - 2026-12-30
 
 ### Changed

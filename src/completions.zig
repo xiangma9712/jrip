@@ -64,7 +64,7 @@ pub fn writeZsh(w: *Io.Writer) !void {
         \\        '--json[Emit extracted fields as compact JSON objects]' \
         \\        '(-m --max-count)'{-m,--max-count}'[Stop after N matching records]:count:' \
         \\        '--stats[Print throughput summary to stderr]' \
-        \\        '(-E --engine)'{-E,--engine}'[Execution engine]:engine:(auto scalar simd neon neon-mt metal)' \
+        \\        '(-E --engine)'{-E,--engine}'[Execution engine]:engine:(auto scalar neon neon-mt)' \
         \\        '--cold[Request cold-mapping reads]' \
         \\        '(-h --help)'{-h,--help}'[Print help]' \
         \\        '*:file:_files'
@@ -116,6 +116,7 @@ pub fn writeZsh(w: *Io.Writer) !void {
         \\        '(-E --engine)'{-E,--engine}'[Execution engine]:engine:(auto scalar simd neon neon-mt metal)' \
         \\        '--gpu-threshold[Auto CPU/GPU crossover threshold in bytes]:bytes:' \
         \\        '--cold[Request cold-mapping reads]' \
+        \\        '(-V --version)'{-V,--version}'[Print version]' \
         \\        '(-h --help)'{-h,--help}'[Print help]' \
         \\        '*:file:_files'
         \\      ;;
@@ -137,7 +138,11 @@ pub fn writeBash(w: *Io.Writer) !void {
         \\
         \\  case "$prev" in
         \\    -E|--engine)
-        \\      COMPREPLY=( $(compgen -W "auto scalar simd neon neon-mt metal" -- "$cur") )
+        \\      if [[ "$cmd" == "extract" ]]; then
+        \\        COMPREPLY=( $(compgen -W "auto scalar neon neon-mt" -- "$cur") )
+        \\      else
+        \\        COMPREPLY=( $(compgen -W "auto scalar simd neon neon-mt metal" -- "$cur") )
+        \\      fi
         \\      return
         \\      ;;
         \\    --quote)
@@ -244,7 +249,7 @@ pub fn writeFish(w: *Io.Writer) !void {
         \\complete -c jrip -n '__fish_seen_subcommand_from extract' -l json -d 'Output compact JSON objects'
         \\complete -c jrip -n '__fish_seen_subcommand_from extract' -s m -l max-count -d 'Max matching records'
         \\complete -c jrip -n '__fish_seen_subcommand_from extract' -l stats -d 'Print throughput summary to stderr'
-        \\complete -c jrip -n '__fish_seen_subcommand_from extract' -s E -l engine -xa 'auto scalar simd neon neon-mt metal' -d 'Execution engine'
+        \\complete -c jrip -n '__fish_seen_subcommand_from extract' -s E -l engine -xa 'auto scalar neon neon-mt' -d 'Execution engine'
         \\complete -c jrip -n '__fish_seen_subcommand_from extract' -l cold -d 'Request cold-mapping reads'
         \\complete -c jrip -n '__fish_seen_subcommand_from extract' -s h -l help -d 'Print help'
         \\

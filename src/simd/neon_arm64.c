@@ -134,7 +134,39 @@ static int jrip_kmp_scan_slice(
     const int do_collect_nl = (collect_newlines != 0 && out_newline_offsets != NULL && newline_cap > 0);
     const int do_collect_m = (collect_matches != 0 && out_match_offsets != NULL && match_cap > 0);
 
-    size_t *lps = (size_t *)malloc(pattern_len * sizeof(size_t));
+    if (start >= end || pattern_len == 0) {
+        out_res->newline_count = 0;
+        out_res->newlines_written = 0;
+        out_res->match_count = 0;
+        out_res->matches_written = 0;
+        out_res->truncated = 0;
+        return 0;
+    }
+
+    if (pattern_len > total_len - start) {
+        for (size_t i = start; i < end; ++i) {
+            if (data[i] == '\n') {
+                if (do_collect_nl) {
+                    if (nl_written < newline_cap) {
+                        out_newline_offsets[nl_written++] = (uint64_t)i;
+                    } else {
+                        truncated = 1;
+                    }
+                }
+                nl_count++;
+            }
+        }
+        out_res->newline_count = nl_count;
+        out_res->newlines_written = nl_written;
+        out_res->match_count = 0;
+        out_res->matches_written = 0;
+        out_res->truncated = truncated;
+        return 0;
+    }
+
+    size_t lps_bytes = 0;
+    if (__builtin_mul_overflow(pattern_len, sizeof(size_t), &lps_bytes)) return -1;
+    size_t *lps = (size_t *)malloc(lps_bytes);
     if (lps == NULL) return -1;
     uint8_t *q_ring = NULL;
     if (quote_mode != 0) {
@@ -1002,9 +1034,11 @@ static __attribute__((noinline, cold)) void jrip_neon_multi_scalar_range(
                     unsigned p = (unsigned)__builtin_ctz(pm);
                     pm &= (pm - 1u);
                     size_t plen = pattern_lens[p];
-                    if (plen == 0 || i + plen > total_len) continue;
+                    if (plen == 0 || plen > total_len - i) continue;
                     const uint8_t *pat = patterns[p];
-                    if (plen == 1 || (data[i + plen - 1] == pat[plen - 1] && jrip_memeq_inline(data + i, pat, plen))) {
+                    if (plen == 1 || (data[i + plen - 1] == pat[plen - 1] &&
+                                      data[i + (plen >> 1)] == pat[plen >> 1] &&
+                                      jrip_memeq_inline(data + i, pat, plen))) {
                         if (do_collect_m) {
                             if (*m_written_io < match_cap) {
                                 out_matches[*m_written_io].offset = (uint64_t)i;
@@ -1243,7 +1277,9 @@ static void jrip_neon_scan_multi_slice(
                         size_t plen = pattern_lens[p];
                         if (plen == 0 || plen > total_len - pos) continue;
                         const uint8_t *pat = patterns[p];
-                        if (plen == 1 || (data[pos + plen - 1] == pat[plen - 1] && jrip_memeq_inline(data + pos, pat, plen))) {
+                        if (plen == 1 || (data[pos + plen - 1] == pat[plen - 1] &&
+                                          data[pos + (plen >> 1)] == pat[plen >> 1] &&
+                                          jrip_memeq_inline(data + pos, pat, plen))) {
                             if (do_collect_m) {
                                 if (m_written < match_cap) {
                                     out_matches[m_written].offset = (uint64_t)pos;

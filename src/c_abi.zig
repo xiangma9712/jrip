@@ -204,7 +204,7 @@ export fn jrip_scan_file(
 
     var mapped = jrip.MappedFile.open(std.mem.span(p), .{
         .cold_hint = cold_hint != 0,
-    }) catch return JRIP_ERR_IO;
+    }) catch |err| return mapError(err);
     defer mapped.close();
 
     return jrip_scan_buffer(

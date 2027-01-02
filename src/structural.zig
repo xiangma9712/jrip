@@ -422,14 +422,20 @@ pub const ArrayView = struct {
             if (off >= self.line_end) return null;
             const b = self.data[off];
             if (b == ']') {
-                const s = readScalarAtBounded(self.data, self.prev_delim_off + 1, self.line_end);
+                const s: []const u8 = if (self.prev_delim_off + 1 < off)
+                    readScalarAtBounded(self.data, self.prev_delim_off + 1, off)
+                else
+                    "";
                 self.prev_delim_off = off;
                 self.idx = self.tokens.len;
                 if (s.len > 0) return .{ .kind = classifyScalar(s), .raw = s };
                 return null;
             }
             if (b == ',') {
-                const s = readScalarAtBounded(self.data, self.prev_delim_off + 1, self.line_end);
+                const s: []const u8 = if (self.prev_delim_off + 1 < off)
+                    readScalarAtBounded(self.data, self.prev_delim_off + 1, off)
+                else
+                    "";
                 self.prev_delim_off = off;
                 self.idx += 1;
                 if (s.len > 0) return .{ .kind = classifyScalar(s), .raw = s };
@@ -674,5 +680,35 @@ test "StructuralCursor respects nesting depth, ValueKind, UTF-16 surrogates, arr
         try std.testing.expect(r3.findArray("obj") == null);
         try std.testing.expectEqualStrings("{}", r3.findValue("obj").?.raw);
         try std.testing.expectEqualStrings("[]", r3.findValue("arr").?.raw);
+    }
+
+    // 6. ArrayView.nextValue must not read past ']' on malformed trailing bytes
+    {
+        const bad_arr = "{\"a\":[1,2]x}\n{\"a\":[1,2]\"z\":3}\n{\"a\":[]}\n{\"a\":[1,]}\n";
+        var idx = try dispatcher.indexStage1Owned(gpa, bad_arr, .{
+            .engine = .neon,
+            .include_scalars = true,
+            .collect_offsets = true,
+        });
+        defer idx.deinit();
+
+        var cur = StructuralCursor.init(bad_arr, idx.structural_offsets);
+
+        var a1 = cur.nextLine().?.findArray("a").?;
+        try std.testing.expectEqualStrings("1", a1.nextValue().?.raw);
+        try std.testing.expectEqualStrings("2", a1.nextValue().?.raw);
+        try std.testing.expect(a1.nextValue() == null);
+
+        var a2 = cur.nextLine().?.findArray("a").?;
+        try std.testing.expectEqualStrings("1", a2.nextValue().?.raw);
+        try std.testing.expectEqualStrings("2", a2.nextValue().?.raw);
+        try std.testing.expect(a2.nextValue() == null);
+
+        var a3 = cur.nextLine().?.findArray("a").?;
+        try std.testing.expect(a3.nextValue() == null);
+
+        var a4 = cur.nextLine().?.findArray("a").?;
+        try std.testing.expectEqualStrings("1", a4.nextValue().?.raw);
+        try std.testing.expect(a4.nextValue() == null);
     }
 }

@@ -46,7 +46,7 @@ pub const MappedFile = struct {
         path_buf[path.len] = 0;
         const path_z: [*:0]const u8 = path_buf[0..path.len :0];
 
-        const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
+        const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
         if (fd < 0) {
             return switch (std.posix.errno(fd)) {
                 .NOENT => error.FileNotFound,

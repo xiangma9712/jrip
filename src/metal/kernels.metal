@@ -105,7 +105,8 @@ kernel void jrip_scan_phase1(
                         if (pos + uint64_t(pat_len) <= valid_len) {
                             bool ok = true;
                             if (pat_len > 1u) {
-                                if (data[pos + last_off] != last_b) {
+                                if (data[pos + last_off] != last_b ||
+                                    (pat_len > 2u && data[pos + (pat_len >> 1u)] != pattern[pat_len >> 1u])) {
                                     ok = false;
                                 } else {
                                     for (uint j = 1u; j + 1u < pat_len; ++j) {
@@ -498,7 +499,8 @@ kernel void jrip_scan_phase2(
             if (pat_len > 0u && ch == first_b && (pre_in_q == want_inside) && i + uint64_t(pat_len) <= valid_len) {
                 bool ok = true;
                 if (pat_len > 1u) {
-                    if (data[i + last_off] != last_b) {
+                    if (data[i + last_off] != last_b ||
+                        (pat_len > 2u && data[i + (pat_len >> 1u)] != pattern[pat_len >> 1u])) {
                         ok = false;
                     } else {
                         for (uint j = 1u; j + 1u < pat_len; ++j) {

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -154,7 +155,7 @@ static void *worker_fn(void *arg) {
 }
 
 int main(void) {
-    CHECK(strcmp(jrip_version(), "0.2.0") == 0);
+    CHECK(strcmp(jrip_version(), "0.2.1") == 0);
     CHECK(jrip_pcore_count() >= 1u);
     CHECK(strcmp(jrip_strerror(JRIP_OK), "ok") == 0);
     CHECK(strcmp(jrip_strerror(JRIP_ERR_INVALID_ARG), "invalid argument") == 0);
@@ -398,6 +399,22 @@ int main(void) {
         /* jrip_scan_file error paths */
         CHECK(jrip_scan_file(NULL, 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_INVALID_ARG);
         CHECK(jrip_scan_file("/tmp/jrip_definitely_nonexistent_file_xyz", 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_IO);
+        CHECK(jrip_scan_file("/tmp", 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_INVALID_ARG);
+        {
+            char long_path[8192];
+            memset(long_path, 'a', sizeof(long_path) - 1);
+            long_path[sizeof(long_path) - 1] = '\0';
+            CHECK(jrip_scan_file(long_path, 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_INVALID_ARG);
+        }
+        {
+            char fifo_path[128];
+            snprintf(fifo_path, sizeof(fifo_path), "/tmp/jrip_test_fifo_%ld", (long)getpid());
+            unlink(fifo_path);
+            if (mkfifo(fifo_path, 0600) == 0) {
+                CHECK(jrip_scan_file(fifo_path, 0, &s_opts, NULL, 0, NULL, 0, &st) == JRIP_ERR_INVALID_ARG);
+                unlink(fifo_path);
+            }
+        }
 
         /* jrip_scan_multi edge/error paths */
         const uint8_t *bad_pats[1] = { NULL };
@@ -579,6 +596,11 @@ int main(void) {
                 if (rc != JRIP_OK || fst.newline_count != expect_nl || fst.match_count != expect_m) {
                     _exit(1);
                 }
+                if (jrip_metal_available() != 0) {
+                    _exit(2);
+                }
+                /* Verify Metal pthread_atfork reset lets jrip_shutdown() return cleanly in forked child */
+                jrip_shutdown();
                 _exit(0);
             }
             int status = 0;

@@ -1,6 +1,6 @@
 .{
     .name = .jrip,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .fingerprint = 0xc690d597caa38c0e,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

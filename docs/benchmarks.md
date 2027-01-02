@@ -31,15 +31,23 @@ Measures steady-state scan throughput over already-`mmap`'d, page-faulted reside
 
 ## 1B. End-to-End CLI Wall-Clock (`64.05 MiB`, `p50` of 7 runs, 2 warmups)
 
-Includes full process spawn, dynamic linker startup, `open`, `mmap`/read, scan, stdout output, and exit. Note semantic differences: `jrip count` counts total substring occurrences + total newlines; `rg -F -c` counts matching lines; `jq` performs full RFC 8259 JSON parsing, AST evaluation, re-serialization, and a pipe to `wc -l`.
+Includes full process spawn, dynamic linker startup, `open`, `mmap`/read, scan, stdout output, and exit. Note semantic differences: `jrip count` counts total substring occurrences + total newlines; `rg -F -c` counts matching lines (and runs single-threaded on a single file).
 
 | Command | p50 (GB/s) | p50 (ms) | Notes |
 |---|---:|---:|---|
 | **`jrip count --engine neon-mt`** | **4.95** | **13.561** | Raw byte scan + newline count (4 P-cores) |
-| `rg -F -c` (default multi-thread) | 3.81 | 17.642 | Matching-line count |
-| `rg -j1 -F -c` (single-thread) | 3.77 | 17.803 | Matching-line count (1 thread) |
+| `rg -F -c` (single file = 1 thread) | 3.81 | 17.642 | Matching-line count |
+| `rg -j1 -F -c` (1 thread) | 3.77 | 17.803 | Matching-line count (1 thread) |
 | `jrip count --engine neon` | 3.63 | 18.493 | Raw byte scan + newline count (1 thread) |
-| `jq -c 'select(.usage.input_tokens != null)' \| wc -l` | 0.17 | 387.794 | Full JSON parse + filter + pipe (different task) |
+
+### 1C. Apples-to-Apples Field Extraction (`jrip extract` vs `jq -r`, `64.05 MiB`, `p50` of 5 runs)
+
+Both commands emit **byte-for-byte identical output** (`1,291` extracted integers, verified with `diff -u`).
+
+| Command | p50 (GB/s) | p50 (ms) | Min (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| **`jrip extract usage.input_tokens`** | **5.77** | **11.63** | **11.29** | **32.0×** |
+| `jq -r '.usage.input_tokens // empty'` | 0.18 | 372.16 | 371.01 | 1.0× |
 
 ---
 
@@ -81,7 +89,7 @@ Reported in **true raw input bytes scanned per second** across all 9 simultaneou
 | **`--quote any` (9 rules)** | 0.15 GB/s (452.03 ms) | 11.89 GB/s (5.65 ms) | **42.44 GB/s (1.58 ms)** | 14.10 GB/s (4.77 ms, GPU 4.47 ms) | `PASS` / `PASS(zc)` |
 | **`--quote inside` (9 rules)** | 0.13 GB/s (511.26 ms) | 7.03 GB/s (9.55 ms) | **25.47 GB/s (2.64 ms)** | — | `PASS` |
 
-*(Note: `metal` falls back to brute-force byte checks when `unique_first_count > 8`—these 9 rules have 8 unique first bytes (`s, A, g, x, A, -` → 5 unique first bytes)—and caps total pattern bytes at `2048`.)*
+*(Note: `metal` falls back to brute-force byte checks when `unique_first_count > 8`—these 9 rules have 5 unique first bytes: `s, A, g, x, -`—and caps total pattern bytes at `2048`.)*
 
 ---
 
@@ -96,6 +104,15 @@ Newline-delimited structural tokenizer inspired by `simdjson` (marks `{ } [ ] : 
 | Offsets (`scalars=yes`, `offsets=yes`) | 0.51 GB/s (131.95 ms) | **10.98 GB/s (6.12 ms)** | **37.19 GB/s (1.81 ms)** | 430,748 | `PASS` |
 
 *(Skipping `vqtbl1q_u8` LUT classification on 64B blocks wholly inside string literals when `include_scalars=true` boosted `scalars=yes` from `23.90 GB/s` → **`37.19 GB/s` (+55.6%)** on `neon-mt` and `6.85 GB/s` → **`10.98 GB/s` (+60.3%)** on 1-core `neon`.)*
+
+### 5B. Dense Short-Line NDJSON Stress Case (`16.14 MiB`, `120,000` lines × 141B, 100% match selectivity, `4.56M` tokens, `iters=7`)
+
+Reported alongside the skewed `64.05 MiB` corpus to honestly expose worst-case dense output / offset-materialization bandwidth (4.56M `u64` offsets ≈ 36 MiB tape written for a 16.14 MiB file):
+
+| Workload | `scalar` | `neon` (1C) | **`neon-mt` (4 P-core)** | `metal` | Verify |
+|---|---:|---:|---:|---:|---|
+| Raw scan (`"input_tokens"`, 120k hits) | 1.25 GB/s (13.55 ms) | 6.53 GB/s (2.59 ms) | **21.44 GB/s (0.79 ms)** | 1.63 GB/s (10.39 ms) | `PASS` / `PASS(zc)` |
+| Structural index (`scalars=yes`, `offsets=yes`) | 0.43 GB/s (39.24 ms) | 2.90 GB/s (5.84 ms) | **3.62 GB/s (4.67 ms)** | — | `PASS` |
 
 ---
 

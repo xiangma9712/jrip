@@ -127,13 +127,18 @@ fn isStdinTty() bool {
 }
 
 fn isHelp(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "help");
+    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help");
 }
 
 fn printErrorAndExit(err: anyerror) noreturn {
     switch (err) {
+        error.ReportedError => std.process.exit(2),
         error.InvalidEngine => {
             std.debug.print("error: invalid --engine value (valid: auto, scalar, simd, neon, neon-mt, metal)\n", .{});
+            std.process.exit(2);
+        },
+        error.UnsupportedEngine => {
+            std.debug.print("error: requested --engine is not supported for this operation\n", .{});
             std.process.exit(2);
         },
         error.InvalidQuoteMode => {
@@ -148,16 +153,16 @@ fn printErrorAndExit(err: anyerror) noreturn {
             std.debug.print("error: too many patterns (maximum is {d})\n", .{jrip.types.max_multi_patterns});
             std.process.exit(2);
         },
+        error.InvalidCharacter, error.Overflow => {
+            std.debug.print("error: invalid numeric flag value\n", .{});
+            std.process.exit(2);
+        },
         error.UnknownFlag, error.MissingOptionValue, error.InvalidArgument, error.EmptyPatternList => {
             std.process.exit(2);
         },
-        error.FileNotFound => {
-            std.debug.print("error: file not found or cannot be opened\n", .{});
-            std.process.exit(1);
-        },
         else => {
             std.debug.print("error: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
+            std.process.exit(2);
         },
     }
 }
@@ -173,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
     defer out.flush() catch {};
 
-    if (args.len < 2 or isHelp(args[1])) {
+    if (args.len < 2 or isHelp(args[1]) or std.mem.eql(u8, args[1], "help")) {
         try printUsage(out);
         return;
     }
@@ -218,10 +223,14 @@ pub fn main(init: std.process.Init) !void {
         };
     } else {
         // ripgrep-style default: `jrip <pattern> [files... | -] [options]`
-        cmdSearch(gpa, out, args[1..]) catch |err| {
+        const found = cmdSearch(gpa, out, args[1..]) catch |err| {
             out.flush() catch {};
             printErrorAndExit(err);
         };
+        if (!found) {
+            out.flush() catch {};
+            std.process.exit(1);
+        }
     }
 }
 
@@ -253,7 +262,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  -H, --with-filename      Always prefix output with filename
         \\      --no-filename        Never prefix output with filename
         \\      --stats              Print throughput summary to stderr
-        \\  -E, --engine <engine>    auto | scalar | simd | neon | neon-mt | metal
+        \\  -E, --engine <engine>    auto | scalar | neon | neon-mt | metal
         \\      --gpu-threshold <B>  Auto CPU/GPU crossover threshold in bytes
         \\      --cold               Request cold-mapping reads (F_NOCACHE / MADV_DONTNEED)
         \\  -V, --version            Print version
@@ -286,7 +295,7 @@ fn printCountHelp(w: *Io.Writer) !void {
         \\      --outside-strings    Count only matches outside JSON string literals
         \\      --quote <mode>       Quote filter mode: any | outside | inside
         \\      --batch              Pack small files into a 16 KiB-aligned BatchArena
-        \\  -E, --engine <engine>    auto | scalar | simd | neon | neon-mt | metal
+        \\  -E, --engine <engine>    auto | scalar | neon | neon-mt | metal
         \\      --gpu-threshold <B>  Auto CPU/GPU crossover threshold in bytes
         \\      --cold               Request cold-mapping reads (F_NOCACHE / MADV_DONTNEED)
         \\  -h, --help               Print this help
@@ -313,7 +322,7 @@ fn printExtractHelp(w: *Io.Writer) !void {
         \\      --json               Emit each matching record as a compact JSON object
         \\  -m, --max-count <N>      Stop after N matching records (0 = unlimited)
         \\      --stats              Print throughput summary to stderr
-        \\  -E, --engine <engine>    auto | scalar | simd | neon | neon-mt
+        \\  -E, --engine <engine>    auto | scalar | neon | neon-mt
         \\      --cold               Request cold-mapping reads
         \\  -h, --help               Print this help
         \\
@@ -562,7 +571,7 @@ fn writeMultiMatchedLines(
     }
 }
 
-fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
+fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !bool {
     var engine: jrip.Engine = .auto;
     var quote_mode: jrip.QuoteMode = .any;
     var gpu_threshold: usize = jrip.types.default_gpu_threshold_bytes;
@@ -589,7 +598,7 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
         }
         if (!end_of_opts and isHelp(a)) {
             try printSearchHelp(w);
-            return;
+            return true;
         }
         if (!end_of_opts and std.mem.startsWith(u8, a, "-") and a.len > 1) {
             const flag = parseFlag(a);
@@ -674,6 +683,7 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
     defer hl_ranges.deinit(gpa);
 
     for (files) |path| {
+        if (hit_limit) break;
         const is_stdin = std.mem.eql(u8, path, "-");
         var stdin_buf: StdinAlignedBuf = .{ .buf = &.{}, .len = 0 };
         var mapped: jrip.MappedFile = undefined;
@@ -689,7 +699,7 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
         } else blk: {
             mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
                 std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
-                return err;
+                return error.ReportedError;
             };
             mapped_open = true;
             break :blk mapped.data();
@@ -799,9 +809,6 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
         }
     }
 
-    if (hit_limit) {
-        std.debug.print("note: output limited to {d} entries (-m/--max-count {d}; total_matches={d})\n", .{ printed, max_count, total_matches });
-    }
     if (show_stats) {
         const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
         const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
@@ -810,6 +817,7 @@ fn cmdSearch(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !v
             .{ files.len, total_bytes, total_newlines, total_matches, last_engine.name(), sec * 1000.0, gbps },
         );
     }
+    return total_matches > 0;
 }
 
 fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !void {
@@ -948,7 +956,7 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
         for (files.items, 0..) |path, fidx| {
             var mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
                 std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
-                return err;
+                return error.ReportedError;
             };
             defer mapped.close();
 
@@ -959,12 +967,14 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
 
             if (!(try arena_batch.tryAppendBytes(fidx, mapped.data()))) {
                 try runChunk(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), engine, quote_mode, gpu_threshold, patterns.items, single_pat, is_multi, &total_bytes, &total_nl, &total_m, &total_ns, &per_pat_totals);
+                total_nl -|= arena_batch.synthetic_newlines;
                 arena_batch.reset();
                 _ = try arena_batch.tryAppendBytes(fidx, mapped.data());
             }
         }
         if (arena_batch.used > 0) {
             try runChunk(gpa, arena_batch.data(), arena_batch.alignedMappedLen(), engine, quote_mode, gpu_threshold, patterns.items, single_pat, is_multi, &total_bytes, &total_nl, &total_m, &total_ns, &per_pat_totals);
+            total_nl -|= arena_batch.synthetic_newlines;
         }
     } else {
         for (files.items) |path| {
@@ -983,7 +993,7 @@ fn cmdCount(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
             } else blk: {
                 mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
                     std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
-                    return err;
+                    return error.ReportedError;
                 };
                 mapped_open = true;
                 break :blk mapped.data();
@@ -1176,12 +1186,18 @@ fn cmdExtract(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !
         return error.InvalidArgument;
     };
 
+    if (engine == .metal or engine == .simd) {
+        return error.UnsupportedEngine;
+    }
+
     var total_bytes: u64 = 0;
     var total_ns: u64 = 0;
     var emitted: usize = 0;
     var hit_limit = false;
 
+    const extract_chunk_bytes: usize = 4 * 1024 * 1024;
     for (files) |path| {
+        if (hit_limit) break;
         const is_stdin = std.mem.eql(u8, path, "-");
         var stdin_buf: StdinAlignedBuf = .{ .buf = &.{}, .len = 0 };
         var mapped: jrip.MappedFile = undefined;
@@ -1197,37 +1213,51 @@ fn cmdExtract(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !
         } else blk: {
             mapped = jrip.MappedFile.open(path, .{ .cold_hint = cold }) catch |err| {
                 std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
-                return err;
+                return error.ReportedError;
             };
             mapped_open = true;
             break :blk mapped.data();
         };
 
-        var idx_res = try jrip.indexStructureOwned(gpa, buf_data, .{
-            .engine = engine,
-            .include_scalars = true,
-            .collect_offsets = true,
-        });
-        defer idx_res.deinit();
-
-        total_bytes += idx_res.stats.bytes_scanned;
-        total_ns += idx_res.stats.elapsed_ns;
-
-        var cur = jrip.StructuralCursor.init(buf_data, idx_res.structural_offsets);
-        while (cur.nextLine()) |rec| {
-            if (max_count > 0 and emitted >= max_count) {
-                hit_limit = true;
-                break;
+        // Stream in newline-aligned bounded windows to cap structural tape memory
+        // and allow -m/--max-count to exit before indexing the entire file.
+        var pos: usize = 0;
+        while (pos < buf_data.len and !hit_limit) {
+            var end: usize = @min(pos + extract_chunk_bytes, buf_data.len);
+            if (end < buf_data.len) {
+                if (std.mem.indexOfScalarPos(u8, buf_data, end, '\n')) |nl| {
+                    end = nl + 1;
+                } else {
+                    end = buf_data.len;
+                }
             }
-            if (try writeExtractedRecord(gpa, w, rec, fields.items, unescape, as_json)) {
-                emitted += 1;
+            const chunk = buf_data[pos..end];
+            pos = end;
+
+            var idx_res = try jrip.indexStructureOwned(gpa, chunk, .{
+                .engine = engine,
+                .include_scalars = true,
+                .collect_offsets = true,
+                .collect_newlines = false,
+            });
+            defer idx_res.deinit();
+
+            total_bytes += idx_res.stats.bytes_scanned;
+            total_ns += idx_res.stats.elapsed_ns;
+
+            var cur = jrip.StructuralCursor.init(chunk, idx_res.structural_offsets);
+            while (cur.nextLine()) |rec| {
+                if (max_count > 0 and emitted >= max_count) {
+                    hit_limit = true;
+                    break;
+                }
+                if (try writeExtractedRecord(gpa, w, rec, fields.items, unescape, as_json)) {
+                    emitted += 1;
+                }
             }
         }
     }
 
-    if (hit_limit) {
-        std.debug.print("note: output limited to {d} records (-m/--max-count {d})\n", .{ emitted, max_count });
-    }
     if (show_stats) {
         const sec = @as(f64, @floatFromInt(@max(total_ns, 1))) / 1_000_000_000.0;
         const gbps = (@as(f64, @floatFromInt(total_bytes)) / 1_000_000_000.0) / sec;
@@ -1273,14 +1303,19 @@ fn cmdBench(gpa: std.mem.Allocator, w: *Io.Writer, args: []const []const u8) !vo
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(gpa);
 
+    var end_of_opts = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (isHelp(a)) {
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts and isHelp(a)) {
             try printBenchHelp(w);
             return;
         }
-        if (std.mem.startsWith(u8, a, "-") and a.len > 1) {
+        if (!end_of_opts and std.mem.startsWith(u8, a, "-") and a.len > 1) {
             const flag = parseFlag(a);
             if (std.mem.eql(u8, flag.name, "-e") or std.mem.eql(u8, flag.name, "--pattern")) {
                 pattern = try takeValue(flag, args, &i);
@@ -2065,23 +2100,33 @@ fn cmdGen(gpa: std.mem.Allocator, io: Io, w: *Io.Writer, args: []const []const u
     var out_path: ?[]const u8 = null;
     var size_mb: usize = 16;
 
+    var end_of_opts = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (isHelp(a)) {
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts and isHelp(a)) {
             try w.writeAll("Usage: jrip gen --out <path> [--size-mb <N>]\n\nGenerates a synthetic skewed-line-length JSONL corpus.\n");
             return;
         }
-        const flag = parseFlag(a);
-        if (std.mem.eql(u8, flag.name, "--out")) {
-            out_path = try takeValue(flag, args, &i);
-        } else if (std.mem.eql(u8, flag.name, "--size-mb")) {
-            const parsed = try std.fmt.parseInt(usize, try takeValue(flag, args, &i), 10);
-            if (parsed < 1) {
-                std.debug.print("error: --size-mb must be >= 1\n", .{});
-                return error.InvalidArgument;
+        if (!end_of_opts and std.mem.startsWith(u8, a, "-") and a.len > 1) {
+            const flag = parseFlag(a);
+            if (std.mem.eql(u8, flag.name, "--out")) {
+                out_path = try takeValue(flag, args, &i);
+            } else if (std.mem.eql(u8, flag.name, "--size-mb")) {
+                const parsed = try std.fmt.parseInt(usize, try takeValue(flag, args, &i), 10);
+                if (parsed < 1) {
+                    std.debug.print("error: --size-mb must be >= 1\n", .{});
+                    return error.InvalidArgument;
+                }
+                size_mb = parsed;
+            } else {
+                std.debug.print("error: unknown argument for gen: {s}\n", .{a});
+                return error.UnknownFlag;
             }
-            size_mb = parsed;
         } else {
             std.debug.print("error: unknown argument for gen: {s}\n", .{a});
             return error.UnknownFlag;

@@ -589,6 +589,31 @@ int main(void) {
 
         jrip_evict_buffer(big, mapped_len);
         jrip_metal_clear_cache();
+
+        /* 10. jrip_shutdown() + safe post-shutdown MT & Metal reuse */
+        jrip_shutdown();
+        jrip_shutdown(); /* idempotent */
+        {
+            jrip_scan_options_t ropts = {
+                .engine = JRIP_ENGINE_NEON_MT,
+                .quote_mode = JRIP_QUOTE_ANY,
+                .pattern = (const uint8_t *)"input_tokens",
+                .pattern_len = 12,
+                .collect_newlines = 0,
+                .collect_matches = 0,
+                .gpu_threshold_bytes = 0,
+            };
+            jrip_scan_stats_t rst;
+            CHECK(jrip_scan_buffer(big, big_len, mapped_len, &ropts, NULL, 0, NULL, 0, &rst) == JRIP_OK);
+            CHECK(rst.newline_count == expect_nl && rst.match_count == expect_m);
+        }
+        /* Reject explicit Metal for jrip_index_structure */
+        {
+            jrip_index_options_t bad_idx = { .engine = JRIP_ENGINE_METAL, .include_scalars = 0, .collect_offsets = 0 };
+            jrip_index_stats_t bist;
+            CHECK(jrip_index_structure((const uint8_t *)sample, len, &bad_idx, NULL, 0, NULL, 0, &bist) == JRIP_ERR_UNSUPPORTED);
+        }
+        jrip_shutdown();
         munmap(big, mapped_len);
     }
 

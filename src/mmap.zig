@@ -39,6 +39,7 @@ pub const MappedFile = struct {
     page_size: usize,
 
     pub fn open(path: []const u8, opts: MapOptions) !MappedFile {
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= path_buf.len) return error.NameTooLong;
         @memcpy(path_buf[0..path.len], path);
@@ -46,14 +47,25 @@ pub const MappedFile = struct {
         const path_z: [*:0]const u8 = path_buf[0..path.len :0];
 
         const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
-        if (fd < 0) return error.FileNotFound;
+        if (fd < 0) {
+            return switch (std.posix.errno(fd)) {
+                .NOENT => error.FileNotFound,
+                .ACCES, .PERM => error.AccessDenied,
+                .ISDIR => error.IsDir,
+                .NOTDIR => error.NotDir,
+                .NAMETOOLONG => error.NameTooLong,
+                .NOMEM, .MFILE, .NFILE => error.SystemResources,
+                else => error.OpenFailed,
+            };
+        }
         defer _ = c.close(fd);
 
-        const end_pos = c.lseek(fd, 0, c.SEEK.END);
-        if (end_pos < 0) return error.StatFailed;
-        _ = c.lseek(fd, 0, c.SEEK.SET);
+        var stat_buf: c.Stat = undefined;
+        if (c.fstat(fd, &stat_buf) != 0) return error.StatFailed;
+        if ((stat_buf.mode & c.S.IFMT) != c.S.IFREG) return error.NotRegularFile;
+        if (stat_buf.size < 0) return error.StatFailed;
 
-        const file_size: usize = @intCast(end_pos);
+        const file_size: usize = @intCast(stat_buf.size);
         if (file_size == 0) {
             return .{
                 .raw = null,

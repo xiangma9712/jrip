@@ -45,7 +45,7 @@ jobs:
           version: 0.17.1
       - name: Run test suite gate (${{ matrix.target }})
         if: ${{ matrix.run_tests }}
-        run: zig build test -Doptimize=ReleaseFast -Dwerror=true --summary all
+        run: zig build test ${{ matrix.flags }} -Doptimize=ReleaseFast -Dwerror=true --summary all
       - name: Build release artifact (${{ matrix.target }})
         run: |
           zig build -Dtarget=${{ matrix.zig_target }} ${{ matrix.flags }} -Doptimize=ReleaseFast -Dwerror=true
@@ -76,9 +76,18 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
           cat SHA256SUMS
+      - name: Detect prerelease tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF_NAME}" =~ -(alpha|beta|rc) ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
           generate_release_notes: true
+          prerelease: ${{ steps.tag.outputs.is_prerelease }}

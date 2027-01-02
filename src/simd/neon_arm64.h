@@ -192,6 +192,12 @@ void jrip_neon_index_stage1_mt(
     jrip_stage1_result_t *out_res
 );
 
+/**
+ * Joins all persistent worker threads and frees per-slot scratch buffers.
+ * Safe to call repeatedly; subsequent MT scans transparently re-spawn workers.
+ */
+void jrip_neon_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif

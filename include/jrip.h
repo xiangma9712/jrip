@@ -189,8 +189,14 @@ int jrip_index_structure(
  */
 void jrip_evict_buffer(const void *data, size_t mapped_len);
 
-/** Evict all cached zero-copy Metal buffers. */
+/** Evict all cached zero-copy Metal buffers and release scratch pools. */
 void jrip_metal_clear_cache(void);
+
+/**
+ * Join persistent worker threads, free NEON scratch pools, and clear Metal caches.
+ * Safe to call multiple times and safe to resume scanning afterwards.
+ */
+void jrip_shutdown(void);
 
 /** Returns 1 if Metal GPU backend is compiled and a Metal device is available, else 0. */
 int jrip_metal_available(void);

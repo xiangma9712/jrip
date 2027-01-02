@@ -122,9 +122,9 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
     int rc = 0;
     @autoreleasepool {
         do {
-            g_initialized = 1;
             g_device = MTLCreateSystemDefaultDevice();
             if (g_device == nil) {
+                g_initialized = 1; /* permanent: no Metal device */
                 rc = -1;
                 break;
             }
@@ -137,7 +137,7 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
 
             g_queue = [g_device newCommandQueue];
             if (g_queue == nil) {
-                rc = -2;
+                rc = -2; /* transient: allow retry */
                 break;
             }
 
@@ -145,7 +145,7 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
                                                      length:msl_len
                                                    encoding:NSUTF8StringEncoding];
             if (src == nil) {
-                rc = -3;
+                rc = -2; /* transient allocation failure */
                 break;
             }
 
@@ -156,12 +156,14 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
                 if (err != nil) {
                     fprintf(stderr, "jrip metal compile error: %s\n", [[err localizedDescription] UTF8String]);
                 }
+                g_initialized = 1; /* permanent: MSL compile failure */
                 rc = -4;
                 break;
             }
 
             id<MTLFunction> fn_phase1 = [lib newFunctionWithName:@"jrip_scan_phase1"];
             if (fn_phase1 == nil) {
+                g_initialized = 1;
                 rc = -5;
                 break;
             }
@@ -170,6 +172,7 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
                 if (err != nil) {
                     fprintf(stderr, "jrip metal pipeline error: %s\n", [[err localizedDescription] UTF8String]);
                 }
+                g_initialized = 1;
                 rc = -6;
                 break;
             }
@@ -216,10 +219,11 @@ int jrip_metal_init(const char *msl_source, size_t msl_len) {
                                               options:MTLResourceStorageModeShared];
             if (g_stats_buf == nil || g_dummy_buf == nil || g_pat_buf == nil ||
                 g_multi_stats_buf == nil || g_multi_pat_buf == nil) {
-                rc = -7;
+                rc = -2; /* transient buffer OOM: allow retry */
                 break;
             }
 
+            g_initialized = 1;
             atomic_store_explicit(&g_ready, 1, memory_order_release);
         } while (0);
     }
@@ -245,6 +249,23 @@ void jrip_metal_evict_buffer(const void *data, size_t mapped_len) {
     pthread_mutex_unlock(&g_pool_mutex);
 }
 
+static void release_oversized_metal_scratch_locked(void) {
+    const size_t max_scratch_bytes = 16u * 1024u * 1024u;
+    if (g_nl_cap_bytes > max_scratch_bytes) {
+        g_nl_buf = nil;
+        g_nl_cap_bytes = 0;
+    }
+    if (g_m_cap_bytes > max_scratch_bytes) {
+        g_m_buf = nil;
+        g_m_cap_bytes = 0;
+    }
+    if (g_chunk_cap_bytes > max_scratch_bytes) {
+        g_trans_buf = nil;
+        g_entry_buf = nil;
+        g_chunk_cap_bytes = 0;
+    }
+}
+
 void jrip_metal_bridge_clear_cache(void) {
     pthread_mutex_lock(&g_pool_mutex);
     for (int i = 0; i < JRIP_INPUT_CACHE_SLOTS; ++i) {
@@ -253,6 +274,13 @@ void jrip_metal_bridge_clear_cache(void) {
         g_cache_lens[i] = 0;
         g_cache_last_use[i] = 0;
     }
+    g_nl_buf = nil;
+    g_nl_cap_bytes = 0;
+    g_m_buf = nil;
+    g_m_cap_bytes = 0;
+    g_trans_buf = nil;
+    g_entry_buf = nil;
+    g_chunk_cap_bytes = 0;
     pthread_mutex_unlock(&g_pool_mutex);
 }
 
@@ -383,6 +411,10 @@ static int jrip_metal_scan_impl(
                     break;
                 }
                 if (g_nl_buf == nil || nl_bytes > g_nl_cap_bytes) {
+                    if (nl_bytes > (size_t)[g_device maxBufferLength]) {
+                        rc = -5;
+                        break;
+                    }
                     id<MTLBuffer> next_nl = [g_device newBufferWithLength:nl_bytes
                                                                   options:MTLResourceStorageModeShared];
                     if (next_nl == nil) {
@@ -403,6 +435,10 @@ static int jrip_metal_scan_impl(
                     break;
                 }
                 if (g_m_buf == nil || m_bytes > g_m_cap_bytes) {
+                    if (m_bytes > (size_t)[g_device maxBufferLength]) {
+                        rc = -5;
+                        break;
+                    }
                     id<MTLBuffer> next_m = [g_device newBufferWithLength:m_bytes
                                                                  options:MTLResourceStorageModeShared];
                     if (next_m == nil) {
@@ -554,6 +590,7 @@ static int jrip_metal_scan_impl(
                 memcpy(out_match_offsets, [m_buf contents], n * sizeof(uint64_t));
             }
         } while (0);
+        release_oversized_metal_scratch_locked();
         pthread_mutex_unlock(&g_pool_mutex);
         return rc;
     }
@@ -781,6 +818,10 @@ int jrip_metal_scan_multi(
                     break;
                 }
                 if (g_nl_buf == nil || nl_bytes > g_nl_cap_bytes) {
+                    if (nl_bytes > (size_t)[g_device maxBufferLength]) {
+                        rc = -5;
+                        break;
+                    }
                     id<MTLBuffer> next_nl = [g_device newBufferWithLength:nl_bytes options:MTLResourceStorageModeShared];
                     if (next_nl == nil) {
                         rc = -2;
@@ -800,6 +841,10 @@ int jrip_metal_scan_multi(
                     break;
                 }
                 if (g_m_buf == nil || m_bytes > g_m_cap_bytes) {
+                    if (m_bytes > (size_t)[g_device maxBufferLength]) {
+                        rc = -5;
+                        break;
+                    }
                     id<MTLBuffer> next_m = [g_device newBufferWithLength:m_bytes options:MTLResourceStorageModeShared];
                     if (next_m == nil) {
                         rc = -2;
@@ -887,6 +932,7 @@ int jrip_metal_scan_multi(
                 memcpy(out_matches, [m_buf contents], n * sizeof(jrip_metal_multi_match_t));
             }
         } while (0);
+        release_oversized_metal_scratch_locked();
         pthread_mutex_unlock(&g_pool_mutex);
         return rc;
     }

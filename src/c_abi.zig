@@ -90,9 +90,9 @@ comptime {
 
 fn mapError(err: anyerror) c_int {
     return switch (err) {
-        error.OutOfMemory => JRIP_ERR_OOM,
-        error.TooManyPatterns, error.InvalidMetalArgument => JRIP_ERR_INVALID_ARG,
-        error.MetalUnavailable, error.MetalMultiPhase2NotImplemented, error.MetalInputTooLarge => JRIP_ERR_UNSUPPORTED,
+        error.OutOfMemory, error.SystemResources => JRIP_ERR_OOM,
+        error.TooManyPatterns, error.InvalidMetalArgument, error.NameTooLong, error.InvalidPath, error.NotRegularFile, error.IsDir, error.NotDir => JRIP_ERR_INVALID_ARG,
+        error.MetalUnavailable, error.MetalMultiPhase2NotImplemented, error.MetalInputTooLarge, error.UnsupportedEngine => JRIP_ERR_UNSUPPORTED,
         error.MetalDispatchFailed => JRIP_ERR_GPU,
         else => JRIP_ERR_IO,
     };
@@ -304,6 +304,7 @@ export fn jrip_index_structure(
     if (newline_cap > 0 and out_newline_offsets == null) return JRIP_ERR_INVALID_ARG;
 
     const eng: jrip.Engine = std.enums.fromInt(jrip.Engine, o.engine) orelse return JRIP_ERR_INVALID_ARG;
+    if (eng == .metal) return JRIP_ERR_UNSUPPORTED;
     const slice: []const u8 = if (len > 0) data.?[0..len] else &.{};
     const s_slice: []u64 = if (structural_cap > 0) out_structural_offsets.?[0..structural_cap] else &.{};
     const nl_slice: []u64 = if (newline_cap > 0) out_newline_offsets.?[0..newline_cap] else &.{};
@@ -338,6 +339,11 @@ export fn jrip_evict_buffer(data: ?*const anyopaque, mapped_len: usize) void {
 }
 
 export fn jrip_metal_clear_cache() void {
+    jrip.metal.clearCache();
+}
+
+export fn jrip_shutdown() void {
+    jrip.simd.shutdownNeon();
     jrip.metal.clearCache();
 }
 

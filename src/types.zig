@@ -171,6 +171,8 @@ pub const Stage1Options = struct {
     include_scalars: bool = false,
     /// When false, counts structural tokens and newlines without materializing offset arrays.
     collect_offsets: bool = true,
+    /// When true (and `collect_offsets` is true), `indexStage1Owned` also allocates/returns `newline_offsets`.
+    collect_newlines: bool = false,
 };
 
 pub const Stage1Output = struct {

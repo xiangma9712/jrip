@@ -22,6 +22,7 @@ pub const PackedEntry = struct {
 pub const BatchArena = struct {
     buf: []align(std.heap.page_size_min) u8,
     used: usize,
+    synthetic_newlines: u64 = 0,
     entries: std.ArrayList(PackedEntry),
     allocator: std.mem.Allocator,
 
@@ -52,6 +53,7 @@ pub const BatchArena = struct {
 
     pub fn reset(self: *BatchArena) void {
         self.used = 0;
+        self.synthetic_newlines = 0;
         self.entries.clearRetainingCapacity();
     }
 
@@ -75,6 +77,7 @@ pub const BatchArena = struct {
         @memcpy(self.buf[start .. start + bytes.len], bytes);
         if (needs_sep) {
             self.buf[start + bytes.len] = '\n';
+            self.synthetic_newlines += 1;
         }
         self.used += needed;
         try self.entries.append(self.allocator, .{
@@ -131,6 +134,7 @@ test "BatchArena packs multiple files 16KB-aligned and resolves offsets accurate
     try std.testing.expect(try arena.tryAppendBytes(20, "{\"b\":2}\n"));
 
     try std.testing.expectEqualStrings("{\"a\":1}\n{\"b\":2}\n", arena.data());
+    try std.testing.expectEqual(@as(u64, 1), arena.synthetic_newlines);
 
     const r1 = arena.resolveOffset(2).?;
     try std.testing.expectEqual(@as(usize, 10), r1.file_index);

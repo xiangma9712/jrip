@@ -1,8 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const SanitizeMode = enum { none, asan_ubsan, tsan };
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -33,12 +31,6 @@ pub fn build(b: *std.Build) void {
         "Treat C/ObjC compiler warnings as errors (default: false)",
     ) orelse false;
 
-    const sanitize = b.option(
-        SanitizeMode,
-        "sanitize",
-        "Enable C/ObjC sanitizers: none | asan_ubsan | tsan (default: none)",
-    ) orelse .none;
-
     const zon = @import("build.zig.zon");
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_metal", enable_metal);
@@ -62,22 +54,6 @@ pub fn build(b: *std.Build) void {
     objc_flag_list.appendSlice(b.allocator, &.{ "-fobjc-arc", opt_flag, "-Wall", "-Wextra" }) catch @panic("OOM");
     if (optimize == .debug or optimize == .safe) objc_flag_list.append(b.allocator, "-g") catch @panic("OOM");
     if (werror) objc_flag_list.append(b.allocator, "-Werror") catch @panic("OOM");
-
-    if (sanitize != .none and is_darwin) {
-        @panic("On macOS, Zig 0.17.1's linker cannot link Xcode zippered clang_rt dylibs (and Clang 22 vs Apple Clang ASan ABI differs). Use `zig build sanitize` instead.");
-    }
-
-    switch (sanitize) {
-        .none => {},
-        .asan_ubsan => {
-            c_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }) catch @panic("OOM");
-            objc_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }) catch @panic("OOM");
-        },
-        .tsan => {
-            c_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=thread", "-fno-omit-frame-pointer" }) catch @panic("OOM");
-            objc_flag_list.appendSlice(b.allocator, &.{ "-fsanitize=thread", "-fno-omit-frame-pointer" }) catch @panic("OOM");
-        },
-    }
 
     const c_flags = c_flag_list.items;
     const objc_flags = objc_flag_list.items;
@@ -234,8 +210,8 @@ pub fn build(b: *std.Build) void {
         });
 
         inline for (.{
-            .{ .name = "asan_ubsan", .flag = "-fsanitize=address,undefined" },
-            .{ .name = "tsan", .flag = "-fsanitize=thread" },
+            .{ .name = "asan_ubsan", .flags = &[_][]const u8{ "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer" } },
+            .{ .name = "tsan", .flags = &[_][]const u8{ "-fsanitize=thread", "-fno-omit-frame-pointer" } },
         }) |san| {
             const link_cmd = b.addSystemCommand(&.{
                 "cc",
@@ -247,7 +223,8 @@ pub fn build(b: *std.Build) void {
             });
             if (werror) link_cmd.addArg("-Werror");
             if (!is_darwin) link_cmd.addArg("-pthread");
-            link_cmd.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+            link_cmd.addArgs(san.flags);
+            link_cmd.addArg("-I");
             link_cmd.addDirectoryArg(b.path("include"));
             link_cmd.addFileArg(b.path("tests/c_abi_test.c"));
 
@@ -262,7 +239,8 @@ pub fn build(b: *std.Build) void {
                 });
                 if (werror) neon_cc.addArg("-Werror");
                 if (!is_darwin) neon_cc.addArg("-pthread");
-                neon_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+                neon_cc.addArgs(san.flags);
+                neon_cc.addArg("-I");
                 neon_cc.addDirectoryArg(b.path("src/simd"));
                 neon_cc.addArg("-c");
                 neon_cc.addFileArg(b.path("src/simd/neon_arm64.c"));
@@ -281,7 +259,8 @@ pub fn build(b: *std.Build) void {
                     "-Wextra",
                 });
                 if (werror) metal_cc.addArg("-Werror");
-                metal_cc.addArgs(&.{ san.flag, "-fno-omit-frame-pointer", "-I" });
+                metal_cc.addArgs(san.flags);
+                metal_cc.addArg("-I");
                 metal_cc.addDirectoryArg(b.path("src/metal"));
                 metal_cc.addArg("-c");
                 metal_cc.addFileArg(b.path("src/metal/metal_bridge.m"));
@@ -318,6 +297,6 @@ pub fn build(b: *std.Build) void {
     run_mutate.addArg(b.graph.zig_exe);
     run_mutate.setCwd(b.path("."));
     run_mutate.addPassthruArgs();
-    const mutate_step = b.step("mutate", "Run pure-Zig mutation testing suite (26 mutants)");
+    const mutate_step = b.step("mutate", "Run pure-Zig mutation testing suite (27 mutants)");
     mutate_step.dependOn(&run_mutate.step);
 }

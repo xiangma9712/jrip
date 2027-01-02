@@ -111,9 +111,10 @@ Measured on **Apple M1 Base** (4 P-core + 4 E-core, 8 GiB UMA, `68.25 GB/s` nomi
 | `rg -F -c` (single file = 1 thread) | 3.81 | 17.642 | Matching-line count |
 | `rg -j1 -F -c` (1 thread) | 3.77 | 17.803 | Matching-line count |
 | `jrip count -E neon` | 3.63 | 18.493 | Raw substring + newline count (1 thread) |
-| `jq -c 'select(.usage.input_tokens != null)' \| wc -l` | 0.17 | 387.794 | Full JSON parse + filter + pipe (different workload) |
+| **`jrip extract usage.input_tokens`** | **5.77** | **11.63** | Field extraction (1,291 values, matches `jq -r`) |
+| `jq -r '.usage.input_tokens // empty'` | 0.18 | 372.16 | Field extraction (1,291 values, **32.0× slower**) |
 
-*(Note: `rg` runs single-threaded on a single file; `jq` performs full JSON parsing and re-serialization rather than raw byte scanning, so it is shown solely as a reference point. Cold-Mapping `DO_PURGE=0` warm UBC soft-faults: `neon-mt` `23.15 GB/s` / `2.90 ms`. True NVMe cold reads require `DO_PURGE=1` with passwordless `sudo purge`.)*
+*(Note: `rg` runs single-threaded on a single file. `jrip extract` vs `jq -r` produces byte-for-byte identical output verified with `diff -u`. See [docs/benchmarks.md](docs/benchmarks.md) for the dense short-line 16 MiB NDJSON stress case and Cold-Mapping notes.)*
 
 ## Architecture at a Glance
 

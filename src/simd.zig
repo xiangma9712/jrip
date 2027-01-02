@@ -13,6 +13,7 @@ const NeonResult = extern struct {
 };
 
 extern fn jrip_neon_pcore_count() u32;
+extern fn jrip_neon_shutdown() void;
 
 extern fn jrip_neon_scan_phase1(
     data: [*]const u8,
@@ -147,6 +148,13 @@ pub fn pcoreCount() u32 {
         return jrip_neon_pcore_count();
     }
     return 1;
+}
+
+/// Joins persistent NEON worker threads and frees per-slot scratch buffers.
+pub fn shutdownNeon() void {
+    if (comptime build_options.enable_neon) {
+        jrip_neon_shutdown();
+    }
 }
 
 /// Dispatches to hand-tuned ARM64 NEON C kernel (Phase 1 or PMULL Phase 2) when available.

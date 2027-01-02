@@ -225,9 +225,14 @@ pub fn scanMulti(
     else
         .scalar;
 
+    if (opts.engine == .simd) {
+        return error.UnsupportedEngine;
+    }
+
     const t0 = nowNs();
     var stats = switch (chosen) {
-        .scalar, .simd => scalar.scanMulti(data, opts, out),
+        .scalar => scalar.scanMulti(data, opts, out),
+        .simd => unreachable,
         .neon => simd.scanMultiNeon(data, opts, out),
         .neon_mt => simd.scanMultiNeonMt(data, opts, out),
         .metal => blk: {
@@ -362,7 +367,8 @@ pub fn indexStage1Owned(
     opts: types.Stage1Options,
 ) !types.OwnedStage1Result {
     var s_cap: usize = if (opts.collect_offsets) @max(data.len / 8, 1024) else 0;
-    var nl_cap: usize = if (opts.collect_offsets) @max(data.len / 256, 256) else 0;
+    const want_nl = opts.collect_offsets and opts.collect_newlines;
+    var nl_cap: usize = if (want_nl) @max(data.len / 256, 256) else 0;
 
     var s_buf: []u64 = if (s_cap > 0) try allocator.alloc(u64, s_cap) else &.{};
     errdefer if (s_buf.len > 0) allocator.free(s_buf);
@@ -384,7 +390,7 @@ pub fn indexStage1Owned(
             s_cap = @intCast(stats.structural_count);
             s_buf = try allocator.alloc(u64, s_cap);
         }
-        if (opts.collect_offsets and stats.newline_count > nl_cap) {
+        if (want_nl and stats.newline_count > nl_cap) {
             if (nl_buf.len > 0) {
                 allocator.free(nl_buf);
                 nl_buf = &.{};
@@ -405,7 +411,7 @@ pub fn indexStage1Owned(
         allocator.free(s_buf);
         s_buf = &.{};
     }
-    if (opts.collect_offsets and stats.newlines_written > 0) {
+    if (want_nl and stats.newlines_written > 0) {
         nl_buf = try allocator.realloc(nl_buf, @intCast(stats.newlines_written));
     } else if (nl_buf.len > 0) {
         allocator.free(nl_buf);

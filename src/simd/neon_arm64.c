@@ -24,6 +24,14 @@ const uint8_t jrip_stage1_hi_cls[16] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+static __attribute__((noinline, cold)) int jrip_memeq_cold(
+    const uint8_t *a,
+    const uint8_t *b,
+    size_t n
+) {
+    return memcmp(a, b, n) == 0;
+}
+
 static inline __attribute__((always_inline)) int jrip_memeq_inline(
     const uint8_t *a,
     const uint8_t *b,
@@ -44,7 +52,7 @@ static inline __attribute__((always_inline)) int jrip_memeq_inline(
         }
         return 1;
     }
-    return memcmp(a, b, n) == 0;
+    return jrip_memeq_cold(a, b, n);
 }
 
 uint32_t jrip_neon_pcore_count(void) {
@@ -338,7 +346,7 @@ static void jrip_neon_scan_phase1_slice(
             uint8x16_t f3 = vceqq_u8(b3, v_first);
 
             uint64_t cand_mask = 0;
-            if (pattern_len > 1 && i + 64 + last_off <= total_len) {
+            if (pattern_len > 1 && total_len >= i + 64 && (total_len - (i + 64)) >= last_off) {
                 /* 2-byte SIMD prefilter: match first AND last byte in lockstep (may peek across chunk end safely up to total_len) */
                 uint8x16_t l0 = vceqq_u8(vld1q_u8(data + i + last_off), v_last);
                 uint8x16_t l1 = vceqq_u8(vld1q_u8(data + i + 16 + last_off), v_last);
@@ -365,7 +373,7 @@ static void jrip_neon_scan_phase1_slice(
             while (cand_mask != 0) {
                 unsigned tz = (unsigned)__builtin_ctzll(cand_mask);
                 size_t pos = i + tz;
-                if (pos + pattern_len <= total_len) {
+                if (pattern_len <= total_len - pos) {
                     if (pattern_len <= 2 ||
                         (data[pos + last_off] == last_b &&
                          data[pos + (pattern_len >> 1)] == pattern[pattern_len >> 1] &&
@@ -402,7 +410,7 @@ static void jrip_neon_scan_phase1_slice(
             }
             nl_count++;
         }
-        if (pattern_len > 0 && b == pattern[0] && i + pattern_len <= total_len) {
+        if (pattern_len > 0 && b == pattern[0] && pattern_len <= total_len - i) {
             if (pattern_len == 1 ||
                 (data[i + pattern_len - 1] == pattern[pattern_len - 1] &&
                  jrip_memeq_inline(data + i, pattern, pattern_len))) {
@@ -486,6 +494,8 @@ static uint64_t g_generation = 0;
 static uint32_t g_pool_threads = 0;   /* number of spawned background workers (slots 1..g_pool_threads) */
 static uint32_t g_active_workers = 0;
 static uint32_t g_workers_done = 0;
+static int g_shutdown_requested = 0;
+static pthread_t g_worker_threads[JRIP_MAX_WORKERS];
 static JripMtSlot g_slots[JRIP_MAX_WORKERS];
 
 static void jrip_mt_atfork_prepare(void) {
@@ -507,6 +517,7 @@ static void jrip_mt_atfork_child(void) {
     g_active_workers = 0;
     g_workers_done = 0;
     g_generation = 0;
+    g_shutdown_requested = 0;
     /* Do NOT call free() in child handler (async-signal-safe); simply drop stale pointers. */
     for (uint32_t w = 0; w < JRIP_MAX_WORKERS; ++w) {
         g_slots[w].nl_buf = NULL;
@@ -604,7 +615,7 @@ static inline uint64_t find_escaped_64(uint64_t bs_mask, uint64_t *prev_escaped_
     return escaped;
 }
 
-static inline void jrip_neon_phase2_scalar_range(
+static __attribute__((noinline, cold)) void jrip_neon_phase2_scalar_range(
     const uint8_t *data,
     size_t start,
     size_t end,
@@ -652,7 +663,7 @@ static inline void jrip_neon_phase2_scalar_range(
             }
         }
 
-        if (pattern_len > 0 && b == first_b && i + pattern_len <= total_len) {
+        if (pattern_len > 0 && b == first_b && pattern_len <= total_len - i) {
             const bool want = (quote_mode == 2) ? (pre_in_q != 0) : (pre_in_q == 0);
             if (want && (pattern_len == 1 ||
                          (data[i + last_off] == last_b &&
@@ -828,7 +839,7 @@ static void jrip_neon_scan_phase2_slice(
                 uint8x16_t f3 = vceqq_u8(b3, v_first);
 
                 uint64_t cand_mask = 0;
-                if (pattern_len > 1 && i + 64 + last_off <= total_len) {
+                if (pattern_len > 1 && total_len >= i + 64 && (total_len - (i + 64)) >= last_off) {
                     uint8x16_t l0 = vceqq_u8(vld1q_u8(data + i + last_off), v_last);
                     uint8x16_t l1 = vceqq_u8(vld1q_u8(data + i + 16 + last_off), v_last);
                     uint8x16_t l2 = vceqq_u8(vld1q_u8(data + i + 32 + last_off), v_last);
@@ -853,11 +864,11 @@ static void jrip_neon_scan_phase2_slice(
                 while (cand_mask != 0) {
                     unsigned tz = (unsigned)__builtin_ctzll(cand_mask);
                     size_t pos = i + tz;
-                    if (pos + pattern_len <= total_len) {
+                    if (pattern_len <= total_len - pos) {
                         if (pattern_len <= 2 ||
                             (data[pos + last_off] == last_b &&
                              data[pos + (pattern_len >> 1)] == pattern[pattern_len >> 1] &&
-                             memcmp(data + pos + 1, pattern + 1, pattern_len - 2) == 0)) {
+                             jrip_memeq_inline(data + pos + 1, pattern + 1, pattern_len - 2))) {
                             if (pattern_len != 2 || data[pos + 1] == last_b) {
                                 if (do_collect_m) {
                                     if (m_written < match_cap) {
@@ -933,7 +944,7 @@ static int ensure_mm_buf(jrip_multi_match_t **buf, size_t *cap, size_t needed) {
 
 /* ---- Multi-Pattern 1-Pass Scanner (`vqtbl1q_u8` nibble-LUT prefilter) ---- */
 
-static inline void jrip_neon_multi_scalar_range(
+static __attribute__((noinline, cold)) void jrip_neon_multi_scalar_range(
     const uint8_t *data,
     size_t start,
     size_t end,
@@ -1230,7 +1241,7 @@ static void jrip_neon_scan_multi_slice(
                         unsigned p = (unsigned)__builtin_ctz(pm);
                         pm &= (pm - 1u);
                         size_t plen = pattern_lens[p];
-                        if (plen == 0 || pos + plen > total_len) continue;
+                        if (plen == 0 || plen > total_len - pos) continue;
                         const uint8_t *pat = patterns[p];
                         if (plen == 1 || (data[pos + plen - 1] == pat[plen - 1] && jrip_memeq_inline(data + pos, pat, plen))) {
                             if (do_collect_m) {
@@ -1324,8 +1335,12 @@ static void *jrip_mt_worker_main(void *arg) {
 
     for (;;) {
         pthread_mutex_lock(&g_work_mutex);
-        while (g_generation == slot->seen_gen) {
+        while (g_generation == slot->seen_gen && !g_shutdown_requested) {
             pthread_cond_wait(&g_work_cv, &g_work_mutex);
+        }
+        if (g_shutdown_requested) {
+            pthread_mutex_unlock(&g_work_mutex);
+            return NULL;
         }
         uint64_t my_gen = g_generation;
         pthread_mutex_unlock(&g_work_mutex);
@@ -1464,12 +1479,10 @@ static void jrip_neon_scan_mt_impl(
         uint32_t idx = g_pool_threads + 1;
         g_slots[idx].worker_idx = idx;
         g_slots[idx].seen_gen = g_generation;
-        pthread_t th;
-        if (pthread_create(&th, NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
+        if (pthread_create(&g_worker_threads[idx], NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
             num_threads = g_pool_threads + 1;
             break;
         }
-        pthread_detach(th);
         g_pool_threads++;
     }
 
@@ -1804,12 +1817,10 @@ void jrip_neon_scan_multi_mt(
         uint32_t idx = g_pool_threads + 1;
         g_slots[idx].worker_idx = idx;
         g_slots[idx].seen_gen = g_generation;
-        pthread_t th;
-        if (pthread_create(&th, NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
+        if (pthread_create(&g_worker_threads[idx], NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
             num_threads = g_pool_threads + 1;
             break;
         }
-        pthread_detach(th);
         g_pool_threads++;
     }
 
@@ -2001,7 +2012,7 @@ void jrip_neon_scan_multi_mt(
 
 /* ---- Stage 1 simdjson-compatible Structural Indexer (vqtbl1q_u8 + PMULL) ---- */
 
-static inline void jrip_stage1_scalar_range(
+static __attribute__((noinline, cold)) void jrip_stage1_scalar_range(
     const uint8_t *data,
     size_t start,
     size_t end,
@@ -2332,12 +2343,10 @@ void jrip_neon_index_stage1_mt(
         uint32_t idx = g_pool_threads + 1;
         g_slots[idx].worker_idx = idx;
         g_slots[idx].seen_gen = g_generation;
-        pthread_t th;
-        if (pthread_create(&th, NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
+        if (pthread_create(&g_worker_threads[idx], NULL, jrip_mt_worker_main, &g_slots[idx]) != 0) {
             num_threads = g_pool_threads + 1;
             break;
         }
-        pthread_detach(th);
         g_pool_threads++;
     }
 
@@ -2515,6 +2524,39 @@ void jrip_neon_index_stage1_mt(
     out_res->truncated = truncated;
 }
 
+void jrip_neon_shutdown(void) {
+    pthread_once(&g_atfork_once, jrip_mt_register_atfork);
+    pthread_mutex_lock(&g_mt_mutex);
+    if (g_pool_threads > 0) {
+        pthread_mutex_lock(&g_work_mutex);
+        g_shutdown_requested = 1;
+        pthread_cond_broadcast(&g_work_cv);
+        pthread_mutex_unlock(&g_work_mutex);
+
+        for (uint32_t idx = 1; idx <= g_pool_threads; ++idx) {
+            pthread_join(g_worker_threads[idx], NULL);
+        }
+        g_pool_threads = 0;
+        g_active_workers = 0;
+        g_workers_done = 0;
+        g_shutdown_requested = 0;
+    }
+    for (uint32_t w = 0; w < JRIP_MAX_WORKERS; ++w) {
+        free(g_slots[w].nl_buf);
+        free(g_slots[w].m_buf);
+        free(g_slots[w].mm_buf);
+        g_slots[w].nl_buf = NULL;
+        g_slots[w].nl_cap = 0;
+        g_slots[w].m_buf = NULL;
+        g_slots[w].m_cap = 0;
+        g_slots[w].mm_buf = NULL;
+        g_slots[w].mm_cap = 0;
+        g_slots[w].seen_gen = 0;
+    }
+    g_generation = 0;
+    pthread_mutex_unlock(&g_mt_mutex);
+}
+
 #else
 
 /* Fallback stubs if compiled without aarch64 */
@@ -2681,5 +2723,7 @@ void jrip_neon_index_stage1_mt(
         out_res
     );
 }
+
+void jrip_neon_shutdown(void) {}
 
 #endif

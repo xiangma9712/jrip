@@ -120,7 +120,13 @@ if command -v rg >/dev/null 2>&1; then
   bench_cli_p50 "rg -j1 -F -c (1T line count)" "$BYTES" rg -j1 -F -c -- "$PATTERN" "$TARGET_FILE"
 fi
 if command -v jq >/dev/null 2>&1 && [[ "$BYTES" -le 100000000 && "$PATTERN" == *input_tokens* ]]; then
-  bench_cli_p50 "jq full parse (select+wc)" "$BYTES" bash -c "jq -c 'select(.usage.input_tokens != null)' '$TARGET_FILE' | wc -l"
+  echo
+  echo "### 1C. Field Extraction Comparison (\`jrip extract\` vs \`jq -r\`)"
+  echo
+  echo "| Command | p50 (GB/s) | p50 (ms) | Records |"
+  echo "|---|---:|---:|---:|"
+  bench_cli_p50 "jrip extract usage.input_tokens" "$BYTES" "$JRIP" extract usage.input_tokens "$TARGET_FILE"
+  bench_cli_p50 "jq -r '.usage.input_tokens // empty'" "$BYTES" jq -r '.usage.input_tokens // empty' "$TARGET_FILE"
 fi
 echo
 
@@ -129,13 +135,22 @@ echo
 if [[ "$DO_PURGE" == "1" ]] && command -v purge >/dev/null 2>&1; then
   if ! sudo -n purge 2>/dev/null; then
     echo "> WARNING: \`sudo -n purge\` failed (passwordless sudo unavailable). Falling back to Cold-Mapping (warm UBC soft-faults)."
+    "$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters 3 --cold --markdown
   else
-    echo "> Executed \`sudo -n purge\` before measurement (true NVMe cold read)."
+    echo "> Executed \`sudo -n purge\` before each engine invocation (true NVMe cold read)."
+    echo
+    echo "| Engine | Elapsed (ms) | Throughput (GB/s) |"
+    echo "|---|---:|---:|"
+    for eng in neon neon-mt metal; do
+      sudo -n purge 2>/dev/null || true
+      line=$("$JRIP" count --cold --engine "$eng" --pattern "$PATTERN" "$TARGET_FILE" 2>/dev/null || echo "failed")
+      echo "| \`$eng\` | — | \`$line\` |"
+    done
   fi
 else
   echo "> \`DO_PURGE=0\`: measures Cold-Mapping (fresh mmap + soft page faults from warm UBC, NOT NVMe NAND)."
+  "$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters 3 --cold --markdown
 fi
-"$JRIP" bench "$TARGET_FILE" --pattern "$PATTERN" --iters 3 --cold --markdown
 echo
 
 echo "## 3. Quote-Aware Scan (\`--outside-strings / --in-strings\`)"

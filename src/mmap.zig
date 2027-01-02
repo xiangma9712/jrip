@@ -60,12 +60,7 @@ pub const MappedFile = struct {
         }
         defer _ = c.close(fd);
 
-        var stat_buf: c.Stat = undefined;
-        if (c.fstat(fd, &stat_buf) != 0) return error.StatFailed;
-        if ((stat_buf.mode & c.S.IFMT) != c.S.IFREG) return error.NotRegularFile;
-        if (stat_buf.size < 0) return error.StatFailed;
-
-        const file_size: usize = @intCast(stat_buf.size);
+        const file_size = try statRegularFileSize(fd);
         if (file_size == 0) {
             return .{
                 .raw = null,
@@ -168,6 +163,41 @@ pub const MappedFile = struct {
         self.mapped_len = 0;
     }
 };
+
+fn statRegularFileSize(fd: c.fd_t) !usize {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const statx_use_c = comptime c.versionCheck(if (builtin.abi.isAndroid())
+            .{ .major = 30, .minor = 0, .patch = 0 }
+        else
+            .{ .major = 2, .minor = 28, .patch = 0 });
+        const sys = if (statx_use_c) c else linux;
+        const req: linux.STATX = .{ .TYPE = true, .SIZE = true };
+        var stx = std.mem.zeroes(linux.Statx);
+        while (true) {
+            switch (sys.errno(sys.statx(fd, "", linux.AT.EMPTY_PATH, req, &stx))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return error.StatFailed,
+            }
+        }
+        if (!stx.mask.TYPE) return error.StatFailed;
+        if ((stx.mode & linux.S.IFMT) != linux.S.IFREG) return error.NotRegularFile;
+        if (!stx.mask.SIZE) return error.StatFailed;
+        return std.math.cast(usize, stx.size) orelse return error.StatFailed;
+    } else {
+        var stat_buf: c.Stat = undefined;
+        while (true) {
+            const rc = c.fstat(fd, &stat_buf);
+            if (rc == 0) break;
+            if (std.posix.errno(rc) == .INTR) continue;
+            return error.StatFailed;
+        }
+        if ((stat_buf.mode & c.S.IFMT) != c.S.IFREG) return error.NotRegularFile;
+        if (stat_buf.size < 0) return error.StatFailed;
+        return std.math.cast(usize, stat_buf.size) orelse return error.StatFailed;
+    }
+}
 
 pub fn hostPageSize() usize {
     if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
